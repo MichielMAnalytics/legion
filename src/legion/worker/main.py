@@ -59,11 +59,13 @@ from legion.models import (
     PromptCommand,
     RestoreProgress,
     StopCommand,
+    TokenUsage,
     TypeSpec,
     UnassignCommand,
     WorkerHeartbeat,
     WorkerKnobs,
     WorkerMem,
+    agent_cap,
     parse_duration,
     type_spec_rev,
 )
@@ -71,11 +73,11 @@ from legion.registry import HARNESSES, load
 from legion.secrets_file import load as load_secrets
 from legion.secrets_file import secret_env
 from legion.worker import sync as sync_mod
-from legion.worker.adapters.base import HarnessAdapter
+from legion.worker.adapters.base import AdapterEvent, HarnessAdapter
 from legion.worker.agents import AgentRuntime
 from legion.worker.cgroup import TMPFS_TYPES, CgroupMem, MemThresholds, fs_type
 from legion.worker.events import Outbox, parse_iso, utcnow
-from legion.worker.harbor import HarborHost
+from legion.worker.harbor import HarborHost, IncarnationRecord, results_dir
 from legion.worker.sync import (
     BucketStats,
     BucketSync,
@@ -442,8 +444,14 @@ class Worker:
         self.tools = tools or ToolsManager(tools_root(cfg.work_root), fetch=self._fetch_tools)
         # harness harbor: what its agents' Trials share on this worker (legion.worker.harbor)
         self.harbor = HarborHost(cfg.work_root / "_harbor" / "_worker", emit=self._resource_event,
-                                 folders=self.tools.folder, controller=self.controller_call)
+                                 folders=self.tools.folder, controller=self.controller_call,
+                                 capped=self._capped)
         self.adapter_factory = adapter_factory or default_adapter_factory(cfg, self.harbor)
+        # this launch's record for legion.results: Slurm keeps it with the results, a local
+        # run in its bundle (WORK_ROOT is the bundle's agents/)
+        root = results_dir() or (cfg.work_root / "_harbor" if cfg.parent_pid is not None else None)
+        self.record = IncarnationRecord(root / "_workers" / cfg.worker_id if root else None,
+                                        cfg.worker_id, cfg.incarnation)
         self.sync = sync
         self.outbox = Outbox()
         self.agents: dict[str, AgentRuntime] = {}
@@ -542,9 +550,25 @@ class Worker:
 
     def _resource_event(self, agent: str, event: dict) -> None:
         """A harbor resource's event for one of this worker's agents (a board mention): the
-        agent's `resource` event, which the controller turns into `<resource>.<kind>` wakes."""
-        if (rt := self.agents.get(agent)) is not None:
+        agent's `resource` event, which the controller turns into `<resource>.<kind>` wakes.
+        A `usage` event (resources.gateway: one inference call) is the agent's usage instead."""
+        if (rt := self.agents.get(agent)) is None:
+            return
+        if event["kind"] == "usage" and event["resource"] == "gateway":
+            rt.on_adapter_event(AdapterEvent("usage", model=rt.spec.harness_model,
+                                             usage=TokenUsage(**event["data"])))
+        else:
             rt.emit("resource", event)
+
+    def _capped(self, agent: str) -> bool:
+        """The agent's cost reached its `loop.while.agent_usd` outside a final round
+        (resources.gateway then refuses its inference calls); an agent not on this worker counts
+        as capped."""
+        rt = self.agents.get(agent)
+        if rt is None:
+            return True
+        cap = agent_cap(rt.spec)
+        return cap is not None and rt.spend_usd() >= cap and not rt.in_final()
 
     def working_count(self) -> int:
         return sum(1 for a in self.agents.values() if a.live)
@@ -568,6 +592,7 @@ class Worker:
                               sync=self.sync, working_count=self.working_count)
             self._set_lineage(rt, cmd)
             self.agents[cmd.agent] = rt
+            self.record.write([cmd.agent])
             self.spec_rev = type_spec_rev(cmd.spec)
             self.drain_window = parse_duration(cmd.spec.drain_window)
             self._spawn(self._setup(rt, cmd))
@@ -1007,6 +1032,7 @@ class Worker:
         }
         for sig, fn in handlers.items():
             loop.add_signal_handler(sig, fn)
+        self.record.write()
         try:
             await self._drained.wait()
         finally:
@@ -1016,6 +1042,7 @@ class Worker:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
         if self.preempted:  # what is left of the budget, for events and the last heartbeat
+            self.record.write(exit="preempted")
             left = max(1.0, self._deadline - loop.time())
             try:
                 await asyncio.wait_for(self._final_reports(), left)
@@ -1025,6 +1052,7 @@ class Worker:
             # before `drained`: that heartbeat lets the controller cancel the job at once.
             # Not in a preemption's budget: the job ends anyway
             await self.harbor.close()
+            self.record.write(exit="drained")  # its Trials ended, verified and kept
             # the loops are stopped: the heartbeat after the events flush is the last one
             self.drained = self._drain_done
             await self._final_reports()

@@ -9,9 +9,11 @@ runs the other teammates, the judges and a model gateway (`model-compat`) in its
 
 ## Setup
 
-- Linux, rootless Podman 4+ (the spec's default backend), Python 3.12+, uv, Git and Git LFS.
-  With dockerd, set `BACKEND=docker`.
-- Read access to the private dataset through Git: `hf auth login --add-to-git-credential`.
+- Linux, rootless Podman 4+ (the spec's default backend), Python 3.12+, uv and Git (plus Git
+  LFS for the parity clone in [A whole dimension](#a-whole-dimension)). With dockerd, set
+  `BACKEND=docker`.
+- Read access to the private dataset: `hf auth login --add-to-git-credential` covers both the
+  workers' Hub download and task selection (which reads the dataset with Git).
 - On an HF cluster CPU node, use Legion’s [Podman setup](../../docs/slurm.md).
 - Inference is paid, including the partner and judge calls of team episodes.
 
@@ -71,6 +73,7 @@ still handles.
 ```sh
 git clone https://huggingface.co/datasets/HuggingFaceSwarms/collaborative-intelligence-benchmark ../cib-harbor
 git -C ../cib-harbor checkout 2404577cc0b03402a86b7195ac62500664f3a75e
+git -C ../cib-harbor lfs install --local  # without it, the pull leaves pointer files
 git -C ../cib-harbor lfs pull
 uv run --with ../cib-harbor/adapter python experiments/cib/parity.py --dataset ../cib-harbor \
   --output results/cib/sharing --concurrency 2
@@ -79,6 +82,6 @@ uv run --with ../cib-harbor/adapter python experiments/cib/parity.py --dataset .
 Add `--case <task-id>` to run and score just one case with incomplete coverage allowed.
 Running the same configuration again reuses admitted cases and waits for live local controllers.
 Unavailable attempts are retained when the driver starts a retry. Use a fresh output directory
-for a new model, gateway configuration or manifest. If a sparse dataset checkout leaves Git LFS
-pointer files in place of task archives, include the root `.gitattributes` and fetch the archives
-before launching.
+for a new model, gateway configuration or manifest. Workers download the task with
+`huggingface_hub`, which fetches the Git LFS archives as files, so they need no `git-lfs`. The
+parity clone above is plain Git, so it still needs the `lfs install` line.

@@ -15,9 +15,10 @@ from typing import Annotated, Any
 import typer
 from typer.core import TyperGroup
 
-from legion import ops, rundir
+from legion import ops, results, rundir
 from legion import status as legion_status
 from legion.client import Client, ClientError
+from legion.harbor.results import safe_error
 from legion.models import SwarmSpec
 from legion.ops import SpecError, check_spec, read_spec, source_header
 from legion.specrender import at_ref
@@ -50,7 +51,7 @@ def _main(ctx: typer.Context, run: str = typer.Option(
         help="Run every command against RUN_DIR (`legion init`): its cluster.env and run.env as "
              "the first --env files, its controller (hosts/controller.host) and token. Also LEGION_RUN_DIR, which "
              "an exported LEGION_URL beats; --run beats LEGION_URL.")) -> None:
-    _API[:] = [] if ctx.invoked_subcommand in ("init", "world") else [
+    _API[:] = [] if ctx.invoked_subcommand in ("init", "results", "sweep", "world") else [
         Client.for_run(run, need_host=ctx.invoked_subcommand not in ("launch", "serve"))]
 
 
@@ -264,6 +265,21 @@ def init(
         raise typer.Exit(1)
 
 
+@app.command(name="results")
+def results_(
+    run_dir: str = typer.Argument(..., metavar="RUN_DIR",
+                                  help="A local run bundle (.legion/<swarm>-<time>/), a folder "
+                                       "holding one, or a Slurm run directory."),
+) -> None:
+    """Print a finished run's result as JSON (docs/results.md): its outcome, each agent's and
+    Trial's outcome and reward, and the paths of Harbor's result.json and verifier files. Read a
+    Slurm run after `legion stop --release`. Offline: no controller."""
+    try:
+        typer.echo(results.load(run_dir).model_dump_json(indent=2))
+    except (OSError, ValueError) as e:
+        _fail([str(e)])
+
+
 @app.command()
 def launch(
     target: str = typer.Argument(..., metavar="FOLDER_OR_SPEC_OR_SWARM"),
@@ -312,6 +328,33 @@ def launch(
             typer.echo(f"local run ended; bundle: {run['run_dir']}/run.json")
         _fail(e.lines)
     _show_launch(spec.swarm, done, strict)
+
+
+@app.command("sweep")
+def sweep(
+    matrix_file: Annotated[Path, typer.Argument(metavar="SWEEP_YAML")],
+    root: Annotated[Path | None, typer.Option(help="Directory for attempt receipts, runs and rows.jsonl.")] = None,
+    profile: Annotated[Path | None, typer.Option(help="Cluster profile for each run.")] = None,
+    secrets: Annotated[Path | None, typer.Option(help="Mode 600 secrets file for legion init.")] = None,
+    plan: Annotated[bool, typer.Option("--plan", help="Print cells and task pins without submitting.")] = False,
+) -> None:
+    """Run or resume a fixed matrix of Slurm experiments."""
+    # The sweep driver uses POSIX file locks. Other commands do not need them.
+    from legion import sweep as sweep_runner
+
+    if root is None and not plan:
+        raise typer.BadParameter("choose a sweep output directory", param_hint="--root")
+    try:
+        planned = sweep_runner.make_plan(matrix_file, profile=profile, secrets_file=secrets)
+        if plan:
+            typer.echo(json.dumps([cell.describe() for cell in planned.cells], indent=2))
+            return
+        rows = sweep_runner.execute(planned, root, profile=profile, secrets_file=secrets, say=typer.echo)
+    except (OSError, TypeError, ValueError) as error:
+        _fail([safe_error(error)])
+    typer.echo(f"summary: {root / 'rows.jsonl'}")
+    if any(row["status"] != "completed" for row in rows):
+        raise typer.Exit(1)
 
 
 def _show_launch(swarm: str, done: dict, strict: bool) -> None:

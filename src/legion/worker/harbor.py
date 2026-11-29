@@ -8,13 +8,17 @@ With LEGION_RESULTS_DIR set (a Slurm worker: `<run dir>/results`, on the shared 
 is graded on outlives the worker's WORK_ROOT (node-local): each ended Trial's `result.json`,
 `config.json` and `verifier/` (a multi-step Trial's `steps/<name>/verifier/`) go to
 `<dir>/<swarm>/<agent>/trials/<trial>/` (adapters/harbor.py) and the resources' exports, at exit,
-to `<dir>/<swarm>/<worker id>/resources/`.
+to `<dir>/<swarm>/<worker id>/resources/`. Each worker launch also keeps an `IncarnationRecord`
+there (and in a local run's `agents/_harbor/`), which legion.results reads.
 
 Each agent is added to the resources as its Trial starts and removed when it leaves (another
 worker of the type, a spawned agent and a re-assigned one alike), and the resources' events for
 an agent (the board's mentions) go to `emit(agent, event)`, which the worker forwards as the
 agent's `resource` event. A resource with a `controller` attribute (resources.spawn) gets
 `controller`, the worker's call to the controller as one of its agents (that agent's token).
+The gateway (resources.gateway) gets `world` (resources.world, when there is one) and `capped`,
+the worker's check whether an agent's cost reached its cap; its `usage` events are the agent's
+usage (worker/main.py).
 """
 
 from __future__ import annotations
@@ -23,11 +27,14 @@ import asyncio
 import logging
 import os
 import shutil
+import socket
 from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from legion.harbor.results import write_json
 from legion.models import TypeSpec
 from legion.secrets_file import exposed, secret_env
 
@@ -61,16 +68,47 @@ def keep_results(src: Path, dest: Path, names: Iterable[str]) -> None:
         log.warning("results of %s not kept in %s: %s", src, dest, e)
 
 
+class IncarnationRecord:
+    """`<folder>/<incarnation>.json`, one per worker launch: its Slurm job, host, start, the
+    agents placed on it and, once it exits through `Worker.run`, `ended_at` and `exit` (drained
+    or preempted). A record without an exit is a worker that was killed or lost; two records of
+    one worker are a relaunch, whose Trials reuse their names (huggingface/legion#121). The
+    folder is `<results dir>/_workers/<worker id>` on Slurm, `<WORK_ROOT>/_harbor/_workers/
+    <worker id>` locally (legion.results). A failed write is logged: a run without its record
+    is still a run."""
+
+    def __init__(self, folder: Path | None, worker: str, incarnation: str | None) -> None:
+        self.path = folder / f"{incarnation}.json" if folder is not None and incarnation else None
+        self.doc: dict[str, Any] = {
+            "worker": worker, "job_id": os.environ.get("SLURM_JOB_ID"),
+            "host": socket.gethostname(), "started_at": datetime.now(UTC).isoformat(),
+            "ended_at": None, "exit": None, "agents": []}
+
+    def write(self, agents: Iterable[str] = (), exit: str | None = None) -> None:
+        if self.path is None:
+            return
+        self.doc["agents"] = sorted(set(self.doc["agents"]) | set(agents))
+        if exit is not None:
+            self.doc.update(exit=exit, ended_at=datetime.now(UTC).isoformat())
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            write_json(self.path, self.doc)
+        except OSError as e:
+            log.warning("incarnation record %s not written: %s", self.path, e)
+
+
 class HarborHost:
     def __init__(self, root: Path, emit: Callable[[str, dict], None] | None = None,
                  folders: Callable[[str], Awaitable[Path]] | None = None,
-                 controller: Callable[[str, str, dict], Awaitable[Any]] | None = None) -> None:
+                 controller: Callable[[str, str, dict], Awaitable[Any]] | None = None,
+                 capped: Callable[[str], bool] | None = None) -> None:
         self.root = Path(root)  # bundle, sources, resource state and exports
         self.emit = emit  # (agent, {"resource", "kind", "data"}): a resource's event
         # version -> the run's tools and resources folders unpacked here (ToolsManager.folder)
         self.folders = folders
         # the worker's controller_call(agent, entry, args): a call as that agent (its own token)
         self.controller = controller
+        self.capped = capped  # the worker's: an agent's cost reached loop.while.agent_usd
         self.resources: Any = None  # legion.harbor Resources, started; None until prepared
         self.bundle: Any = None  # the vendored ToolBundle; None: the run has no tools
         self.task_path: Path | None = None  # the pinned task, downloaded for every agent here
@@ -135,6 +173,10 @@ class HarborHost:
             for provider in resources.providers.values():
                 if hasattr(provider, "controller"):  # resources.spawn: calls as one agent
                     provider.controller = self.controller
+                if hasattr(provider, "capped"):  # resources.gateway
+                    provider.world = resources.providers.get("world")
+                    if self.capped is not None:
+                        provider.capped = self.capped
             try:
                 await resources.start()
             except BaseException:
