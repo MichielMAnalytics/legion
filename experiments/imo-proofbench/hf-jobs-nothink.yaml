@@ -41,6 +41,8 @@ loop:
     max: null
   while:
     until: 30m
+    until_from: first_turn
+    quiet: 90s
     max_rounds: 100
     agent_output_tokens: 32768
   final:

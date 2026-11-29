@@ -44,6 +44,7 @@ def test_math_spec(name, revision, filename):
     assert spec.loop.on == ["message_board.channel", "message_board.mention", "message_board.thread"]
     assert spec.loop.wake.min_gap == "20s" and spec.loop.wake.max is None
     assert spec.loop.while_.until == "30m" and spec.loop.while_.max_rounds == 100
+    assert spec.loop.while_.until_from == "first_turn" and spec.loop.while_.quiet == "90s"
     assert spec.loop.while_.agent_output_tokens == 32768
     artifact = "/app/proof.md" if name == "imo-proofbench" else "/app/answer.txt"
     assert artifact in spec.loop.final.prompt
@@ -51,6 +52,8 @@ def test_math_spec(name, revision, filename):
     assert compiled.types["agent"].env["LEGION_RESULTS_DIR"] == "./results"
     assert compiled.types["agent"].loop.every == "24h"
     assert compiled.types["agent"].loop.on == spec.loop.on
+    assert compiled.types["agent"].loop.while_.until_from == "first_turn"
+    assert compiled.types["agent"].loop.while_.quiet == "90s"
     assert compiled.types["agent"].loop.while_.agent_output_tokens == 32768
     assert compiled.types["agent"].loop.final.prompt == spec.loop.final.prompt
     if filename == "spec.yaml":
