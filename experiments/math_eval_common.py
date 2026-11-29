@@ -14,59 +14,245 @@ from urllib.error import HTTPError, URLError
 
 import httpx
 
+from legion import results as legion_results
+
+
+def _read_json_dict(path: Path) -> dict | None:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _is_local_bundle(path: Path) -> bool:
+    doc = _read_json_dict(path / "run.json")
+    return doc is not None and "spec" in doc and "agents" in doc
+
+
+def _is_legion_run_dir(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    if _is_local_bundle(path):
+        return True
+    bundles = [p.parent for p in sorted(path.glob(".legion/*/run.json"))
+               if _is_local_bundle(p.parent)]
+    if len(bundles) == 1:
+        return True
+    if ((path / "experiment" / "spec.yaml").is_file()
+            or (path / "attempt.json").is_file()
+            or ((path / "launch").is_dir() and any((path / "launch").glob("*.env")))):
+        return True
+    results_dir = path / "results"
+    return results_dir.is_dir() and any(results_dir.glob("*/_workers"))
+
+
+def _discover_legion_runs(root: Path) -> list[Path]:
+    """Return Legion run directories at or directly inside `root`, if any."""
+    if _is_legion_run_dir(root):
+        return [root]
+    if not root.is_dir():
+        return []
+    bundles = [p.parent for p in sorted(root.glob(".legion/*/run.json"))
+               if _is_local_bundle(p.parent)]
+    if bundles:
+        return bundles
+    return [child for child in sorted(root.iterdir()) if _is_legion_run_dir(child)]
+
+
+def _parse_finished_at(finished, result_path: Path) -> float | None:
+    if finished is None:
+        return None
+    try:
+        timestamp = datetime.fromisoformat(finished)
+        if timestamp.utcoffset() is None:
+            raise ValueError("timestamp has no timezone")
+        return timestamp.timestamp()
+    except (ValueError, AttributeError, TypeError, OverflowError) as exc:
+        raise ValueError(f"Invalid finished_at in {result_path}") from exc
+
+
+def _trial_order(finished: float | None, trial_name: str) -> tuple[float | None, int, str]:
+    match = re.search(r"-t(\d+)$", trial_name)
+    return (finished, int(match.group(1)) if match else 0, trial_name)
+
+
+def _extract_task(data: dict, result_path: Path, fallback_selector: str | None = None) -> tuple[str, str]:
+    task = data.get("task_name")
+    if not isinstance(task, str) or not task:
+        if isinstance(fallback_selector, str) and fallback_selector:
+            task = fallback_selector
+        else:
+            raise ValueError(f"Missing task_name in {result_path}")
+    task_id = task.rsplit("/", 1)[-1]
+    if not task_id or task_id in {".", ".."}:
+        raise ValueError(f"Invalid task_name in {result_path}: {task!r}")
+    return task, task_id
+
+
+def _resolve_verifier(trial_dir: Path, verifier_dir: Path | None = None) -> Path:
+    if verifier_dir is not None and verifier_dir.is_dir():
+        return verifier_dir
+    verifier = trial_dir / "verifier"
+    if verifier.is_dir():
+        return verifier
+    candidates = sorted(trial_dir.glob("steps/*/verifier"))
+    if len(candidates) != 1:
+        raise ValueError(f"Expected one verifier directory in {trial_dir}")
+    return candidates[0]
+
+
+def _board_post_count(run_result: legion_results.RunResult) -> int | None:
+    files = [run_result.root / export.path for export in run_result.exports
+             if export.resource == "message_board" and export.path.name == "board.jsonl"]
+    if not files:
+        return None
+    return sum(1 for path in files
+               for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
+
+
+def _select_agent_trial(run_root: Path, agent_res: legion_results.AgentResult):
+    candidates = [t for t in agent_res.trials if t.outcome.completed] or list(agent_res.trials)
+    if not candidates:
+        raise ValueError(f"No trials found for {agent_res.name} in {run_root}")
+    selected = None
+    for trial_res in candidates:
+        result_path = run_root / trial_res.result_path
+        trial_dir = result_path.parent
+        data = json.loads(result_path.read_text(encoding="utf-8"))
+        finished = _parse_finished_at(data.get("finished_at"), result_path)
+        order = _trial_order(finished, trial_res.name)
+        if selected is not None and (finished is None or selected[0][0] is None):
+            raise ValueError(f"Cannot order multiple trials without finished_at for {agent_res.name}")
+        if selected is None or order > selected[0]:
+            selected = (order, trial_res, trial_dir, result_path, data)
+    _, trial_res, trial_dir, result_path, data = selected
+    return trial_res, trial_dir, result_path, data
+
+
+def _excluded_record(run_dir: Path, run_result: legion_results.RunResult) -> dict:
+    task = None
+    for agent_res in run_result.agents:
+        if agent_res.trials:
+            doc = _read_json_dict(run_result.root / agent_res.trials[-1].result_path)
+            if doc and isinstance(doc.get("task_name"), str) and doc["task_name"]:
+                task = doc["task_name"]
+                break
+    if task is None:
+        selector = run_result.task.get("selector")
+        if isinstance(selector, str) and selector:
+            task = selector
+    task_id = task.rsplit("/", 1)[-1] if isinstance(task, str) and task else None
+    if task_id in {".", ".."}:
+        task_id = None
+    return {
+        "run": str(run_dir),
+        "run_id": run_result.run_id,
+        "attempt_id": run_result.attempt_id,
+        "attempt": run_result.attempt,
+        "swarm": run_result.swarm,
+        "compute": run_result.compute,
+        "task": task,
+        "task_id": task_id,
+        "outcome": run_result.outcome.value,
+        "reasons": list(run_result.reasons),
+    }
+
+
+def _load_legion_run(run_dir: Path) -> tuple[list[dict], dict | None]:
+    run_result = legion_results.load(run_dir)
+    if not run_result.outcome.completed:
+        return [], _excluded_record(run_dir, run_result)
+    selector = run_result.task.get("selector")
+    board_posts = _board_post_count(run_result)
+    teams: dict[tuple[str, str, str], list[dict]] = {}
+    for agent_res in run_result.agents:
+        trial_res, trial_dir, result_path, data = _select_agent_trial(run_result.root, agent_res)
+        task, task_id = _extract_task(data, result_path, fallback_selector=selector)
+        verifier_hint = run_result.root / trial_res.verifier_dir if trial_res.verifier_dir is not None else None
+        verifier = _resolve_verifier(trial_dir, verifier_hint)
+        teams.setdefault((run_result.swarm, task, task_id), []).append({
+            "agent": agent_res.name,
+            "trial": str(trial_dir),
+            "verifier": verifier,
+            "result": data,
+            "reward": trial_res.reward,
+        })
+    loaded = [{
+        "run": str(run_dir),
+        "run_id": run_result.run_id,
+        "attempt_id": run_result.attempt_id,
+        "attempt": run_result.attempt,
+        "swarm": swarm,
+        "outcome": run_result.outcome.value,
+        "board_posts": board_posts,
+        "task": task,
+        "task_id": task_id,
+        "agents": agents,
+    } for (swarm, task, task_id), agents in sorted(teams.items())]
+    return loaded, None
+
+
+def _load_raw_trials(root: Path) -> list[dict]:
+    """Fallback for raw exported Harbor trial trees (`<root>/<swarm>/<agent>/trials/<trial>/`)."""
+    grouped = {}
+    for result in sorted(root.rglob("result.json")):
+        trial = result.parent
+        if trial.parent.name != "trials":
+            continue
+        data = json.loads(result.read_text(encoding="utf-8"))
+        task, task_id = _extract_task(data, result)
+        agent = trial.parent.parent.name
+        swarm = trial.parent.parent.parent.relative_to(root).as_posix()
+        key = (swarm, task, agent)
+        finished = _parse_finished_at(data.get("finished_at"), result)
+        order = _trial_order(finished, trial.name)
+        previous = grouped.get(key)
+        if previous is not None and (finished is None or previous[0][0] is None):
+            raise ValueError(f"Cannot order multiple trials without finished_at for {agent}")
+        if previous is None or order > previous[0]:
+            grouped[key] = (order, trial, data, task_id)
+    if not grouped:
+        raise ValueError(f"No Legion trial results found under {root}")
+    teams: dict[tuple[str, str, str], list[dict]] = {}
+    for (swarm, task, agent), (_, trial, data, task_id) in grouped.items():
+        verifier = _resolve_verifier(trial)
+        teams.setdefault((swarm, task, task_id), []).append({
+            "agent": agent, "trial": str(trial), "verifier": verifier, "result": data,
+        })
+    return [{"run": str(root), "swarm": swarm, "task": task, "task_id": task_id, "agents": agents}
+            for (swarm, task, task_id), agents in sorted(teams.items())]
+
+
+def load_results(roots) -> tuple[list[dict], list[dict]]:
+    """Read Legion runs via `legion.results` (or raw exported Harbor trial trees), returning
+    `(completed_runs, excluded_runs)`. Non-completed Legion runs are excluded from scoring."""
+    runs: list[dict] = []
+    excluded: list[dict] = []
+    for root in roots:
+        root_path = Path(root)
+        legion_dirs = _discover_legion_runs(root_path)
+        if legion_dirs:
+            for run_dir in legion_dirs:
+                loaded, skipped = _load_legion_run(run_dir)
+                runs.extend(loaded)
+                if skipped is not None:
+                    excluded.append(skipped)
+        else:
+            runs.extend(_load_raw_trials(root_path))
+    return runs, excluded
+
 
 def load_runs(roots):
     """Read independent result trees, keeping the latest completed trial per agent."""
-    runs = []
-    for root in roots:
-        root = Path(root)
-        grouped = {}
-        for result in sorted(root.rglob("result.json")):
-            trial = result.parent
-            if trial.parent.name != "trials":
-                continue
-            data = json.loads(result.read_text())
-            task = data.get("task_name")
-            if not isinstance(task, str) or not task:
-                raise ValueError(f"Missing task_name in {result}")
-            agent = trial.parent.parent.name
-            swarm = trial.parent.parent.parent.relative_to(root).as_posix()
-            task_id = task.rsplit("/", 1)[-1]
-            if not task_id or task_id in {".", ".."}:
-                raise ValueError(f"Invalid task_name in {result}: {task!r}")
-            key = (swarm, task, agent)
-            finished = data.get("finished_at")
-            if finished is not None:
-                try:
-                    timestamp = datetime.fromisoformat(finished)
-                    if timestamp.utcoffset() is None:
-                        raise ValueError("timestamp has no timezone")
-                    finished = timestamp.timestamp()
-                except (ValueError, AttributeError, TypeError, OverflowError) as exc:
-                    raise ValueError(f"Invalid finished_at in {result}") from exc
-            match = re.search(r"-t(\d+)$", trial.name)
-            order = (finished, int(match.group(1)) if match else 0, trial.name)
-            previous = grouped.get(key)
-            if previous is not None and (finished is None or previous[0][0] is None):
-                raise ValueError(f"Cannot order multiple trials without finished_at for {agent}")
-            if previous is None or order > previous[0]:
-                grouped[key] = (order, trial, data, task_id)
-        if not grouped:
-            raise ValueError(f"No Legion trial results found under {root}")
-        teams = {}
-        for (swarm, task, agent), (_, trial, data, task_id) in grouped.items():
-            verifier = trial / "verifier"
-            if not verifier.is_dir():
-                candidates = sorted(trial.glob("steps/*/verifier"))
-                if len(candidates) != 1:
-                    raise ValueError(f"Expected one verifier directory in {trial}")
-                verifier = candidates[0]
-            teams.setdefault((swarm, task, task_id), []).append({
-                "agent": agent, "trial": str(trial), "verifier": verifier, "result": data,
-            })
-        runs.extend({"run": str(root), "swarm": swarm, "task": task, "task_id": task_id, "agents": agents}
-                    for (swarm, task, task_id), agents in sorted(teams.items()))
+    runs, _ = load_results(roots)
     return runs
+
+
+def run_metadata(team):
+    """Optional Legion run metadata populated when loaded via `legion.results`."""
+    return {key: team[key] for key in ("run_id", "attempt_id", "attempt", "outcome", "board_posts")
+            if key in team and team[key] is not None}
 
 
 def read_text(path):
@@ -74,15 +260,17 @@ def read_text(path):
 
 
 def offline_reward(agent):
-    result = agent["result"].get("verifier_result") or {}
-    if not result and agent["verifier"].parent.parent.name == "steps":
-        step_name = agent["verifier"].parent.name
-        matches = [s for s in agent["result"].get("step_results", []) or []
-                   if s.get("step_name") == step_name]
-        if len(matches) == 1:
-            result = matches[0].get("verifier_result") or {}
-    reward = (result.get("rewards") or {}).get("reward")
-    if reward not in (0, 1):
+    reward = agent.get("reward")
+    if reward is None:
+        result = agent["result"].get("verifier_result") or {}
+        if not result and agent["verifier"].parent.parent.name == "steps":
+            step_name = agent["verifier"].parent.name
+            matches = [s for s in agent["result"].get("step_results", []) or []
+                       if s.get("step_name") == step_name]
+            if len(matches) == 1:
+                result = matches[0].get("verifier_result") or {}
+        reward = (result.get("rewards") or {}).get("reward")
+    if type(reward) is bool or reward not in (0, 1):
         raise ValueError(f"Missing binary verifier reward in {agent['trial']}")
     return int(reward)
 

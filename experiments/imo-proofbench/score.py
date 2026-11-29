@@ -11,12 +11,13 @@ from math_eval_common import (
     DEFAULT_JUDGE_MODEL,
     compare_proof,
     judge_text,
-    load_runs,
+    load_results,
     majority,
     output_tokens,
     parse_proof_points,
     read_text,
     remove_self_evaluation,
+    run_metadata,
     summary,
 )
 
@@ -39,7 +40,8 @@ def grade(proof, ref, args):
 
 def score(roots, args):
     records = []
-    for team in load_runs(roots):
+    runs, excluded = load_results(roots)
+    for team in runs:
         rows = []
         for agent in team["agents"]:
             verifier = agent["verifier"]
@@ -61,7 +63,7 @@ def score(roots, args):
         # A consensus is an identical proof, not a vote over numerical grades.
         consensus_scores = [r["score"] for r in rows if consensus and r["proof"] == consensus]
         records.extend(rows)
-        records.append({"type": "team", "run": team["run"], "swarm": team["swarm"],
+        records.append({"type": "team", "run": team["run"], "swarm": team["swarm"], **run_metadata(team),
                         "task": team["task"], "task_id": team["task_id"], "n": len(rows),
                         "mean": summary(r["score"] for r in rows)["mean"],
                         "max": max(r["score"] for r in rows),
@@ -76,12 +78,13 @@ def score(roots, args):
                         "consensus_percent_of_7": (100 * sum(consensus_scores) / (7 * len(consensus_scores))
                                                    if consensus_scores else None),
                         "selected_percent_of_7": 100 * selected[0]["score"] / 7 if selected else None})
+    records.extend({"type": "excluded", **item} for item in excluded)
     return records
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("runs", nargs="+")
+    parser.add_argument("runs", nargs="+", help="Legion run directories (local bundles or Slurm RUN_DIRs) or raw results directories")
     parser.add_argument("--k", type=int, default=4)
     parser.add_argument("--judge-model", help="Defaults to Kimi for OpenAI-compatible APIs or Gemini for Gemini")
     parser.add_argument("--provider", choices=["openai", "gemini"], default="openai")

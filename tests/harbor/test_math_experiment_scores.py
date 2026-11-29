@@ -916,3 +916,204 @@ def test_judge_cli_preserves_explicit_model(name, provider, monkeypatch, capsys)
     mod.main()
     capsys.readouterr()
     assert captured[0].judge_model == "custom-model"
+
+
+def _write_slurm_run(root: Path, swarm: str, task: str, agents: dict[str, tuple[str | None, int]],
+                     *, worker_exit: str = "drained", board_posts: int = 0,
+                     proof: str | None = None, attempt: dict | None = None,
+                     tokens: int | None = None) -> Path:
+    """Create a Slurm RUN_DIR readable by legion.results.load."""
+    dataset, task_id = task.split("/", 1)
+    spec = (
+        f"name: {swarm}\n"
+        "model: Qwen/Qwen3.8-27B\n"
+        f"task:\n  repo: https://huggingface.co/datasets/HuggingFaceSwarms/{dataset}\n"
+        f"  selector: {task_id}\n"
+        "compute: slurm\n"
+        "environment:\n  backend: podman\n"
+        "naming: consecutive-id\n"
+        f"agents:\n  count: {len(agents)}\n"
+    )
+    (root / "experiment").mkdir(parents=True, exist_ok=True)
+    (root / "experiment" / "spec.yaml").write_text(spec, encoding="utf-8")
+    if attempt is not None:
+        (root / "attempt.json").write_text(json.dumps(attempt), encoding="utf-8")
+    base = root / "results" / swarm
+    for name, (answer, reward) in agents.items():
+        tdir = base / name / "trials" / f"{swarm}-{name}-t1"
+        verifier = tdir / "verifier"
+        verifier.mkdir(parents=True, exist_ok=True)
+        doc = {"task_name": task, "finished_at": "2026-11-29T10:00:00Z",
+               "verifier_result": {"rewards": {"reward": float(reward)}}}
+        if tokens is not None:
+            doc["agent_result"] = {"n_output_tokens": tokens}
+        (tdir / "result.json").write_text(json.dumps(doc), encoding="utf-8")
+        if answer is not None:
+            (verifier / "answer.txt").write_text(answer, encoding="utf-8")
+        if proof is not None:
+            (verifier / "proof.md").write_text(proof, encoding="utf-8")
+            (verifier / "grade.json").write_text(json.dumps({"status": "submitted_for_judge"}), encoding="utf-8")
+            (verifier / "reference.json").write_text(json.dumps({
+                "problem": "P", "solution": "S", "grading_guidelines": "G", "max_score": 7,
+            }), encoding="utf-8")
+    inc = base / "_workers" / "w0" / f"{1:032x}.json"
+    inc.parent.mkdir(parents=True, exist_ok=True)
+    inc.write_text(json.dumps({
+        "worker": "w0", "job_id": "101", "started_at": "2026-11-29T09:50:00+00:00",
+        "ended_at": "2026-11-29T10:01:00+00:00", "exit": worker_exit, "agents": sorted(agents),
+    }), encoding="utf-8")
+    if board_posts:
+        board = base / "w0" / "resources" / "message_board" / "board.jsonl"
+        board.parent.mkdir(parents=True, exist_ok=True)
+        lines = [json.dumps({"id": i + 1, "text": f"msg {i + 1}"}) for i in range(board_posts)]
+        board.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return root
+
+
+def _write_local_bundle(root: Path, swarm: str, task: str, agents: dict[str, tuple[str | None, int]],
+                        *, crashes: int = 0, board_posts: int = 0) -> Path:
+    """Create a local .legion/<bundle> readable by legion.results.load."""
+    _, task_id = task.split("/", 1)
+    bundle = root / ".legion" / f"{swarm}-20261129-100000"
+    bundle.mkdir(parents=True, exist_ok=True)
+    (bundle / "run.json").write_text(json.dumps({
+        "swarm": swarm,
+        "started_at": "2026-11-29T09:50:00+00:00",
+        "ended_at": "2026-11-29T10:01:00+00:00",
+        "stop_reason": "idle",
+        "spec": {"types": {"agent": {
+            "replicas": len(agents),
+            "harbor": {"config": {"task": {"selector": task_id}}},
+        }}},
+        "agents": [{"name": name, "worker": "w0"} for name in sorted(agents)],
+        "workers": [{"id": "w0", "crashes": crashes}],
+    }), encoding="utf-8")
+    harbor = bundle / "agents" / "_harbor"
+    for name, (answer, reward) in agents.items():
+        tdir = harbor / name / "trials" / f"{swarm}-{name}-t1"
+        verifier = tdir / "verifier"
+        verifier.mkdir(parents=True, exist_ok=True)
+        (tdir / "result.json").write_text(json.dumps({
+            "task_name": task, "finished_at": "2026-11-29T10:00:00Z",
+            "verifier_result": {"rewards": {"reward": float(reward)}},
+        }), encoding="utf-8")
+        if answer is not None:
+            (verifier / "answer.txt").write_text(answer, encoding="utf-8")
+    if board_posts:
+        board = harbor / "_worker" / "resources" / "message_board" / "board.jsonl"
+        board.parent.mkdir(parents=True, exist_ok=True)
+        lines = [json.dumps({"id": i + 1, "text": f"msg {i + 1}"}) for i in range(board_posts)]
+        board.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return bundle
+
+
+def test_smallmath_loads_slurm_and_sweep_via_legion_results(tmp_path):
+    mod = module("smallmath")
+    task = "smallmath/smallmath-0015"
+    sweep = tmp_path / "sweep"
+    _write_slurm_run(
+        sweep / "cell-1-r1", "cell-1-r1", task,
+        {"agent-001": ("0", 0), "agent-002": ("0", 0)},
+        worker_exit="preempted",
+        attempt={"run_id": "cell-1", "attempt": 1, "phase": "infrastructure_failure", "failure": "worker_crash"},
+    )
+    _write_slurm_run(
+        sweep / "cell-1-r2", "cell-1-r2", task,
+        {"agent-001": ("+083", 1), "agent-002": ("83", 1)},
+        worker_exit="drained", board_posts=5, tokens=42,
+        attempt={"run_id": "cell-1", "attempt": 2, "phase": "completed"},
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"tasks": [{"task": "smallmath-0015", "level": 4}]}))
+    result = mod.score([sweep], manifest)
+    assert len(result["teams"]) == 1
+    team = result["teams"][0]
+    assert team["swarm"] == "cell-1-r2"
+    assert team["run_id"] == "cell-1"
+    assert team["attempt"] == 2
+    assert team["outcome"] == "completed"
+    assert team["board_posts"] == 5
+    assert team["maj_at_n"] == 1
+    assert [a["output_tokens"] for a in team["agents"]] == [42, 42]
+    assert len(result["excluded_runs"]) == 1
+    excluded = result["excluded_runs"][0]
+    assert excluded["run_id"] == "cell-1"
+    assert excluded["attempt"] == 1
+    assert excluded["outcome"] == "preempted"
+    assert excluded["task_id"] == "smallmath-0015"
+
+
+def test_answerbench_loads_local_bundle_and_excludes_worker_replaced(tmp_path):
+    mod = module("imo-answerbench")
+    task = "imo-answerbench/imo-bench-algebra-001"
+    good_root = tmp_path / "good"
+    _write_local_bundle(good_root, "good-team", task,
+                        {"agent-001": ("3", 1), "agent-002": ("3", 1)},
+                        crashes=0, board_posts=3)
+    bad_root = tmp_path / "bad"
+    bad_bundle = _write_local_bundle(bad_root, "bad-team", task,
+                                     {"agent-001": ("0", 0), "agent-002": ("0", 0)},
+                                     crashes=1)
+    result = mod.score([good_root, bad_bundle], answer_args())
+    assert len(result["teams"]) == 1
+    assert result["teams"][0]["swarm"] == "good-team"
+    assert result["teams"][0]["outcome"] == "completed"
+    assert result["teams"][0]["board_posts"] == 3
+    assert result["solo"] == {"count": 2, "mean": 1.0}
+    assert len(result["excluded_runs"]) == 1
+    assert result["excluded_runs"][0]["swarm"] == "bad-team"
+    assert result["excluded_runs"][0]["outcome"] == "worker_replaced"
+
+
+@respx.mock
+def test_proofbench_skips_judge_for_excluded_legion_runs(tmp_path, monkeypatch):
+    mod = module("imo-proofbench")
+    monkeypatch.setenv("TEST_JUDGE_KEY", "test")
+    task = "imo-proofbench/pb-basic-001"
+    good = _write_slurm_run(
+        tmp_path / "good", "pb-good", task,
+        {"agent-001": (None, 1), "agent-002": (None, 1)},
+        worker_exit="drained", board_posts=4, proof="A valid proof.",
+    )
+    preempted = _write_slurm_run(
+        tmp_path / "preempted", "pb-bad", task,
+        {"agent-001": (None, 1), "agent-002": (None, 1)},
+        worker_exit="preempted", proof="Should never be judged.",
+    )
+    route = respx.post("https://judge/v1/chat/completions").mock(
+        return_value=openai_reply("Good proof. <points>7 out of 7</points>"))
+    records = mod.score([good, preempted], proof_args())
+    assert route.call_count == 2
+    teams = [r for r in records if r["type"] == "team"]
+    excluded = [r for r in records if r["type"] == "excluded"]
+    assert len(teams) == 1
+    assert teams[0]["swarm"] == "pb-good"
+    assert teams[0]["outcome"] == "completed"
+    assert teams[0]["board_posts"] == 4
+    assert len(excluded) == 1
+    assert excluded[0]["swarm"] == "pb-bad"
+    assert excluded[0]["outcome"] == "preempted"
+    comparison = mod.compare_proof(records, 4)
+    assert comparison[-1]["type"] == "comparison_summary"
+
+
+def test_legion_run_ignores_incomplete_earlier_trial_and_mixes_with_raw_root(tmp_path):
+    mod = module("smallmath")
+    task = "smallmath/smallmath-0015"
+    slurm = _write_slurm_run(
+        tmp_path / "slurm-team", "team-1", task,
+        {"agent-001": ("83", 1), "agent-002": ("83", 1)},
+        worker_exit="drained",
+    )
+    # Move agent-001's completed trial to -t2 and leave an empty crashed -t1 beside it.
+    trials_dir = slurm / "results" / "team-1" / "agent-001" / "trials"
+    (trials_dir / "team-1-agent-001-t1").rename(trials_dir / "team-1-agent-001-t2")
+    (trials_dir / "team-1-agent-001-t1").mkdir()
+    raw_solo = tmp_path / "raw-solo"
+    trial(raw_solo, "smallmath-0015", "agent-001", "83", 1)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"tasks": [{"task": "smallmath-0015", "level": 6}]}))
+    result = mod.score([slurm, raw_solo], manifest)
+    assert result["excluded_runs"] == []
+    assert len(result["teams"]) == 2
+    assert result["overall"]["maj_at_n"] == {"count": 2, "mean": 1.0}

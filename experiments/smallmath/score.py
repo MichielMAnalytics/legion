@@ -10,11 +10,12 @@ from huggingface_hub import hf_hub_download
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from math_eval_common import (
     compare_binary,
-    load_runs,
+    load_results,
     majority,
     offline_reward,
     output_tokens,
     read_text,
+    run_metadata,
     summary,
 )
 
@@ -40,7 +41,8 @@ def score(roots, manifest, k=4):
     metadata = json.loads(Path(manifest).read_text())
     levels = {item["task"]: int(item["level"]) for item in metadata["tasks"]}
     teams = []
-    for team in load_runs(roots):
+    runs, excluded = load_results(roots)
+    for team in runs:
         if team["task_id"] not in levels or levels[team["task_id"]] not in range(1, 7):
             raise ValueError(f"Missing valid difficulty for {team['task']}")
         rows = []
@@ -53,21 +55,23 @@ def score(roots, manifest, k=4):
         votes = [row["correct"] for row in rows if row["answer"] == winner] if winner else []
         if len(set(votes)) > 1:
             raise ValueError("Identical answers received inconsistent grades")
-        teams.append({"run": team["run"], "swarm": team["swarm"], "task": team["task"],
-                      "task_id": team["task_id"], "level": levels[team["task_id"]], "n": len(rows), "agents": rows,
+        teams.append({"run": team["run"], "swarm": team["swarm"], **run_metadata(team),
+                      "task": team["task"], "task_id": team["task_id"], "level": levels[team["task_id"]],
+                      "n": len(rows), "agents": rows,
                       "majority_answer": winner, "maj_at_n": votes[0] if votes else 0})
     def metrics(group):
         return {"solo": summary(a["correct"] for t in group for a in t["agents"]),
                 "maj_at_n": summary(t["maj_at_n"] for t in group),
                 "by_n": {str(n): summary(t["maj_at_n"] for t in group if t["n"] == n)
                          for n in sorted({t["n"] for t in group})}}
-    return {"comparison": compare_binary(teams, k), "overall": metrics(teams), "levels": {str(n): metrics([t for t in teams
-            if t["level"] == n]) for n in range(1, 7)}, "teams": teams}
+    return {"comparison": compare_binary(teams, k), "overall": metrics(teams),
+            "levels": {str(n): metrics([t for t in teams if t["level"] == n]) for n in range(1, 7)},
+            "teams": teams, "excluded_runs": excluded}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("runs", nargs="+")
+    parser.add_argument("runs", nargs="+", help="Legion run directories (local bundles or Slurm RUN_DIRs) or raw results directories")
     parser.add_argument("--k", type=int, default=4)
     parser.add_argument("--manifest", help="Pinned SmallMath tasks/manifest.json")
     args = parser.parse_args()

@@ -92,7 +92,7 @@ Output-token means use the saved Harbor trial's `result.json` field `agent_resul
 
 ## Scoring
 
-Pass one or more result roots, each containing `<swarm>/<agent>/trials/<trial>/result.json` and its `verifier/` directory. The trial with the latest completion timestamp per agent is used (attempt number breaks timestamp ties); multiple trials with a missing completion timestamp are rejected as ambiguous; each root/swarm/task is a separate team. A missing verifier directory or required grading metadata is an error. The examples above write to `$RESULTS_DIR`.
+Pass one or more Legion run directories (Slurm `RUN_DIR`s, local `.legion/<swarm>-<time>/` bundles, or folders containing them) — loaded through [`legion.results`](../../docs/results.md) — or raw exported result roots containing `<swarm>/<agent>/trials/<trial>/result.json` and `verifier/`. Legion runs whose `legion.results` outcome is not `completed` (such as `preempted`, `worker_replaced`, `worker_lost`, `timeout`, `harness_error` or `unknown`) are excluded from grading and benchmark aggregates and emitted as `{"type": "excluded", ...}` JSONL records with their `outcome` and `reasons`; completed runs also surface `run_id`, `attempt`, `outcome` and exported `board_posts` counts on their team records. The trial with the latest completion timestamp per agent is used (attempt number breaks timestamp ties); multiple trials with a missing completion timestamp are rejected as ambiguous; each root/swarm/task is a separate team. A missing verifier directory or required grading metadata is an error. The examples above write to `$RESULTS_DIR`.
 
 ```sh
 uv run python experiments/imo-proofbench/score.py "$RESULTS_DIR" \

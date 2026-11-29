@@ -14,13 +14,14 @@ from math_eval_common import (
     compare_binary,
     find_last_boxed_content,
     judge_text,
-    load_runs,
+    load_results,
     majority,
     offline_reward,
     output_tokens,
     parse_answer_verdict,
     read_text,
     remove_self_evaluation,
+    run_metadata,
     summary,
 )
 
@@ -70,7 +71,8 @@ def equivalent(answer, gold, problem, args):
 
 def score(roots, args):
     teams = []
-    for team in load_runs(roots):
+    runs, excluded = load_results(roots)
+    for team in runs:
         rows = []
         ref = None
         problem = None
@@ -96,11 +98,14 @@ def score(roots, args):
         votes = [row["correct"] for row in rows if row["answer"] == winner] if winner else []
         if len(set(votes)) > 1:
             raise ValueError("Identical answers received inconsistent grades")
-        teams.append({"run": team["run"], "swarm": team["swarm"], "task": team["task"], "task_id": team["task_id"],
+        teams.append({"run": team["run"], "swarm": team["swarm"], **run_metadata(team),
+                      "task": team["task"], "task_id": team["task_id"],
                       "agents": rows, "n": len(rows), "majority_answer": winner,
                       "maj_at_n": votes[0] if votes else 0,
                       "best_of_n": max(row["correct"] for row in rows)})
-    return {"comparison": compare_binary(teams, getattr(args, "k", 4)), "teams": teams, "solo": summary(row["correct"] for t in teams for row in t["agents"]),
+    return {"comparison": compare_binary(teams, getattr(args, "k", 4)), "teams": teams,
+            "excluded_runs": excluded,
+            "solo": summary(row["correct"] for t in teams for row in t["agents"]),
             "maj_at_n": summary(t["maj_at_n"] for t in teams),
             "best_of_n": summary(t["best_of_n"] for t in teams),
             "by_n": {str(n): {"maj_at_n": summary(t["maj_at_n"] for t in teams if t["n"] == n),
@@ -110,7 +115,7 @@ def score(roots, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("runs", nargs="+", help="Legion results directories; one per run")
+    parser.add_argument("runs", nargs="+", help="Legion run directories (local bundles or Slurm RUN_DIRs) or raw results directories")
     parser.add_argument("--k", type=int, default=4)
     parser.add_argument("--judge", action="store_true")
     parser.add_argument("--provider", choices=["openai", "gemini"], default="openai")
