@@ -339,6 +339,8 @@ class Spec(Config):
                 f"loop final.reserve_usd ({reserve:g}) is more than limits.budget_usd"
             )
         for name, backend in sandboxed.items():
+            if backend == "boxd":  # a boxd machine has no lifetime cap
+                continue
             role = self.roles()[name]
             turn = ((role.workers and role.workers.turn_timeout) or self.workers.turn_timeout
                     or TypeSpec.model_fields["turn_timeout"].default)
@@ -417,9 +419,14 @@ class Spec(Config):
             if budgets and role.model not in (None, self.model) and role.pricing is None:
                 raise ValueError(f"agents.roles.{name} has its own model: budgets need its pricing")
         if self.compute.kind == "hf-jobs" and kinds - set(SANDBOXES):
-            raise ValueError("compute hf-jobs cannot run containers: use backend hf-sandbox or e2b")
+            raise ValueError("compute hf-jobs cannot run containers: use backend hf-sandbox, e2b or boxd")
         if self.compute.kind == "slurm" and "docker" in kinds:
             raise ValueError("compute slurm runs rootless: use backend podman or hf-sandbox")
+        if self.compute.kind == "slurm" and "boxd" in kinds:
+            # as with e2b below: Harbor's boxd environment reads BOXD_API_KEY from os.environ by
+            # default; pass api_key from secret_env() to lift this
+            raise ValueError("compute slurm keeps BOXD_API_KEY out of the worker's environment, "
+                             "where Harbor's boxd environment reads it: use backend podman or hf-sandbox")
         if self.compute.kind == "slurm" and "e2b" in kinds:
             # shortcut: the E2B client reads E2B_API_KEY from os.environ only, and a Slurm worker
             # has it in LEGION_WORKER_SECRETS_FILE; pass api_key from secret_env() to lift this
@@ -554,7 +561,8 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
     # the task's verifier reads exactly these from the worker (legion.harbor.verifier): never
     # legion's own tokens, nor the workers' Hub or sandbox token where it is theirs
     worker_tokens = (["HF_TOKEN"] if remote else []) + (
-        ["E2B_API_KEY"] if any(spec.backend_of(r) == "e2b" for r in roles.values()) else [])
+        ["E2B_API_KEY"] if any(spec.backend_of(r) == "e2b" for r in roles.values()) else []) + (
+        ["BOXD_API_KEY"] if any(spec.backend_of(r) == "boxd" for r in roles.values()) else [])
     for name in spec.task.secrets:
         if name.startswith(OWN_PREFIX):
             raise ValueError(f"task.secrets: {name} is legion's own (its controller and world "
@@ -572,7 +580,8 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
     def secrets(backend):
         """A role's workers' secrets: the resources', and its backend's (and compute's)."""
         own = (["HF_TOKEN"] if backend == "hf-sandbox" or spec.compute.kind == "hf-jobs" else []
-               ) + (["E2B_API_KEY"] if backend == "e2b" else [])
+               ) + (["E2B_API_KEY"] if backend == "e2b" else []
+               ) + (["BOXD_API_KEY"] if backend == "boxd" else [])
         return list(dict.fromkeys(shared + own))  # a Space board's HF_TOKEN may be the sandboxes'
     def lifetime(inference: Inference | None) -> Inference | None:
         """An `hf_jobs` block's `timeout` filled in: the job outlives the run by a margin."""
@@ -657,7 +666,7 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
     })
     for name, ts in swarm.types.items():  # the task's grading is known only now
         backend = ts.harbor.config["environment"]["backend"]
-        if backend not in SANDBOXES:
+        if backend not in SANDBOXES or backend == "boxd":  # a boxd machine has no lifetime cap
             continue
         grading = math.ceil(ts.harbor.agent_env_wait)
         setup = E2B_SETUP_S if backend == "e2b" else 0  # as Spec.checks counts it

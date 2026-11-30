@@ -461,4 +461,5 @@ class E2B(_RetryTransfer, e2b.E2BEnvironment):
 ENGINES = {"docker": Docker, "podman": Podman}  # backend -> the class, on a local engine
 ENVIRONMENTS = {"docker": "legion.harbor.envs:Docker", "podman": "legion.harbor.envs:Podman",
                 "hf-sandbox": "legion.harbor.envs:HFSandbox",
-                "e2b": "legion.harbor.envs:E2B"}  # backend -> import_path
+                "e2b": "legion.harbor.envs:E2B",
+                "boxd": "harbor.environments.boxd:BoxdEnvironment"}  # backend -> import_path
