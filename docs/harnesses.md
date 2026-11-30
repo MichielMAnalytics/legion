@@ -136,16 +136,17 @@ the world over the network (`transport: http`), and `transport: unix` is refused
 A run whose roles all use one backend behaves as before: docker and podman agents keep their
 mounted sockets, and sandbox agents use HTTP.
 
-Board rules are enforced only through the socket proxy, so in a mixed run they are not
-enforced (nor, as before, on sandbox backends). `legion launch` warns when that happens.
+Board rules are enforced only through the socket proxy or the gateway (`transport: gateway`, sandbox
+roles on hf-jobs), so in a mixed run over HTTP they are not enforced (nor on sandbox backends
+without the gateway). `legion launch` warns when that happens.
 
 ## Known gaps
 
 - Harness versions are Harbor's defaults for Codex and Claude Code; only Pi's is pinned.
 - No LiteLLM or OpenRouter connections; without `resources.gateway`, Codex and Claude Code call
   their provider directly.
-- Board rules are not enforced in mixed-backend runs (HTTP transport) until the board server
-  enforces them.
+- Board rules are not enforced over HTTP transport (mixed-backend runs, sandboxes without the
+  gateway) until the board server enforces them.
 - Sandbox roles cannot spawn agents: that needs the controller reachable from remote
   sandboxes.
 - Behind the gateway, a Codex or Claude Code call cut mid-stream is under-counted, and costs

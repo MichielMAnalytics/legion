@@ -355,11 +355,14 @@ resources:
   world:
     url: '${WORLD_URL}'
     transport: gateway    # or an env world ("Env worlds" below)
+  message_board:
+    url: '${BOARD_URL}'   # a Space board, private or public
+    transport: gateway
 ```
 
 - It runs in each worker job, at `https://<job id>--8790.hf.jobs`. The spec allows it only with
-  a sandbox backend (`e2b`, `hf-sandbox`) and `compute: hf-jobs`, and `transport: gateway` only
-  with a gateway.
+  a sandbox backend (`e2b`, `hf-sandbox`) and `compute: hf-jobs`, and `transport: gateway`
+  (world, board) only with a gateway.
 - Each Trial gets a new token when it starts; its end, the next Trial's token and the agent
   leaving the worker revoke it. The gateway names the agent from the token, never from its headers. Agents
   send it as `X-World-Token` (Pi through its models.json headers, Codex through its provider's
@@ -383,8 +386,13 @@ resources:
 - Any other path is 404, a call without a live token 401, a ninth call in flight 429. One log
   line per call (refusals at WARNING); the export `resources/gateway/usage.json` has each agent's
   calls and tokens.
-- Sandboxes keep the open web. No board route: the board stays on `transport: http`, so a
-  private Space board still doesn't work for sandbox roles until the gateway relays the board.
+- `/board/v1/...` goes to the board (`message_board.transport: gateway`) through the socket
+  proxy's checks: only the board tools' routes, the comms `rules`, at most 1 MiB. The gateway
+  adds the agent's board token and, for a private Space, the worker's Hub token for its gate; the
+  agent's board tools send its gateway token (`MSGBOARD_TOKEN_HEADER: X-World-Token`). So a
+  private Space board works for sandbox roles. Without it the board stays on `transport: http`:
+  the agent holds its board token, a private Space is refused and `rules` are not enforced.
+- Sandboxes keep the open web.
 - The gateway counts tokens only, and only what a call reports. A stream cut mid-way is
   under-counted: Messages counts only its input, Responses nothing if cut before its terminal
   event. Costs outside the token counts are not tracked: server tools such as web search,

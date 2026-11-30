@@ -16,9 +16,9 @@ worker of the type, a spawned agent and a re-assigned one alike), and the resour
 an agent (the board's mentions) go to `emit(agent, event)`, which the worker forwards as the
 agent's `resource` event. A resource with a `controller` attribute (resources.spawn) gets
 `controller`, the worker's call to the controller as one of its agents (that agent's token).
-The gateway (resources.gateway) gets `world` (resources.world, when there is one) and `capped`,
-the worker's check whether an agent's cost reached its cap; its `usage` events are the agent's
-usage (worker/main.py).
+The gateway (resources.gateway) gets `world` and `board` (resources.world and
+resources.message_board, when there are) and `capped`, the worker's check whether an agent's
+cost reached its cap; its `usage` events are the agent's usage (worker/main.py).
 """
 
 from __future__ import annotations
@@ -176,6 +176,7 @@ class HarborHost:
                     provider.controller = self.controller
                 if hasattr(provider, "capped"):  # resources.gateway
                     provider.world = resources.providers.get("world")
+                    provider.board = resources.providers.get("message_board")
                     if self.capped is not None:
                         provider.capped = self.capped
             try:

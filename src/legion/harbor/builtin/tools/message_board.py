@@ -20,7 +20,9 @@ BUNDLE_FILES = {"msgboard": ["msgboard/__init__.py", "msgboard/client.py"]}
 def _client(max_retries=10):
     socket_path = os.environ.get("MSGBOARD_SOCKET")
     transport = httpx.HTTPTransport(uds=socket_path) if socket_path else None
-    return Client.from_env(transport=transport, timeout=10, max_retries=max_retries)
+    # behind the worker's gateway: its token goes in the header the gateway reads
+    header = {"token_header": h} if (h := os.environ.get("MSGBOARD_TOKEN_HEADER")) else {}
+    return Client.from_env(transport=transport, timeout=10, max_retries=max_retries, **header)
 
 
 # read/wait with unread=True keep, per channel, the last message the agent was shown: one container per

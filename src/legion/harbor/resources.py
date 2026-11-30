@@ -10,10 +10,13 @@ from .results import safe_error
 
 def for_backend(options, backend):
     """The run's `resources:` options for agents on `backend`: a sandbox has no socket to mount,
-    so its agents call the board over http (and a private Space is refused at start)."""
+    so its agents call the board over http (and a private Space is refused at start), or
+    through the worker's gateway (transport gateway)."""
     if backend not in SANDBOXES or "message_board" not in options:
         return options
-    return {**options, "message_board": {**(options["message_board"] or {}), "transport": "http"}}
+    board = options["message_board"] or {}
+    transport = "gateway" if board.get("transport") == "gateway" else "http"
+    return {**options, "message_board": {**board, "transport": transport}}
 
 
 def load_module(path):

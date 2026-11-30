@@ -313,6 +313,9 @@ class Spec(Config):
                              "hf-jobs: sandboxes reach it on the worker job's public port")
         if (self.resources.get("world") or {}).get("transport") == "gateway" and not gateway:
             raise ValueError("resources.world transport gateway needs resources.gateway")
+        if (self.resources.get("message_board") or {}).get("transport") == "gateway" and \
+                not gateway:
+            raise ValueError("resources.message_board transport gateway needs resources.gateway")
         if (self.resources.get("world") or {}).get("env") and self.naming != "consecutive-id":
             raise ValueError("resources.world.env needs naming: consecutive-id (agent i of the "
                              "roster has the env's seat i-1)")
@@ -452,8 +455,10 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
             if api != spec.inference.api_format:
                 own[name] = spec.inference.model_copy(update={"api_format": api})
     board = spec.resources.get("message_board") or {}
-    direct = (any(spec.backend_of(r) in SANDBOXES for r in roles.values())
-              or board.get("transport") == "http")  # agents without the worker's proxy socket
+    # agents without the worker's proxy socket or gateway
+    direct = board.get("transport") != "gateway" and (
+        any(spec.backend_of(r) in SANDBOXES for r in roles.values())
+        or board.get("transport") == "http")
     if direct and board.get("space_id") and board.get("private") is not False:
         raise ValueError("resources.message_board.private: set it to false: agents never get a "
                          "Hub token, and agents without the worker's proxy socket (sandboxes, "

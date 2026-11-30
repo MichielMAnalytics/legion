@@ -9,6 +9,7 @@ import legion.harbor
 from legion.controller.jobs import HubJobsClient
 from legion.controller.reconcile import reconcile
 from legion.harbor.config import Config, reasoning_effort
+from legion.harbor.resources import for_backend
 from legion.harbor.spec import Spec, compile_spec, substitute
 from legion.models import SwarmSpec, load_spec_yaml, loop_refusals
 from legion.ops import UNENFORCED, SpecError, check_spec, keep_pins, role_lines
@@ -424,8 +425,8 @@ def test_servers_on_this_machine_need_agents_on_it(tmp_path, edit, error):
 
 def test_a_space_board_is_public_and_on_one_worker(tmp_path):
     """A worker deploys a space_id board (and rotates its operator token): one worker per run,
-    and a private Space only where agents mount the worker's proxy socket (no Hub token in any
-    container)."""
+    and a private Space only where agents mount the worker's proxy socket or go through its
+    gateway (no Hub token in any container)."""
     data = load_spec_yaml(COMPILE)
     data["resources"]["message_board"] = {"space_id": "ns/board", "channels": ["general"]}
     for name in ("team.md", "answers.md", "round.md"):
@@ -453,6 +454,14 @@ def test_a_space_board_is_public_and_on_one_worker(tmp_path):
     data["resources"]["message_board"]["transport"] = "http"  # no socket: refused again
     with pytest.raises(ValueError, match="private: set it to false: agents never get a Hub token"):
         compiled()
+    # sandboxes behind the worker's gateway, which adds the gate's token: may be private too
+    data["resources"]["message_board"]["transport"] = "gateway"
+    data.update(environment={"backend": "e2b"}, compute="hf-jobs", namespace="ns")
+    with pytest.raises(ValueError, match="message_board transport gateway needs resources.gateway"):
+        compiled()
+    data["resources"]["gateway"] = {}
+    board = for_backend(compiled().types["answers"].harbor.resources, "e2b")["message_board"]
+    assert board["transport"] == "gateway"  # not forced to http on a sandbox
 
 
 def test_roles_sharing_the_run_loop_split_its_reserve(tmp_path):

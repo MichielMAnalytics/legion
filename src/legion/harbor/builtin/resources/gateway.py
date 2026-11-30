@@ -18,6 +18,10 @@ service keys. It listens on a port of the worker job, which the controller expos
 - `GET /world/manifest`, `POST /world/tools/<name>`: to resources.world (transport gateway),
   which adds the world secret and the agent's name after the socket proxy's checks, or for an
   env world (`env`) calls the env's upstream with the agent's own credential.
+- `/board/v1/...`: to resources.message_board (transport gateway), whose `forward` makes the rule
+  proxy's checks (its routes, the comms rules) and adds the agent's board token and a private
+  Space's gate token. The agent's board client sends its gateway token as `X-World-Token`
+  (`MSGBOARD_TOKEN_HEADER`).
 Every other path is 404, a call without a live token 401. One log line per call; refusals at
 WARNING. `export` writes each agent's calls and tokens.
 """
@@ -165,7 +169,8 @@ class Resource:
     def __init__(self, options, *, state_dir, agents, secrets):
         self.options = Options.model_validate(options or {})
         self.secrets = secrets
-        self.world = None  # resources.world, set by the worker (legion.worker.harbor)
+        # resources.world and resources.message_board, set by the worker (legion.worker.harbor)
+        self.world = self.board = None
         self.capped = lambda name: False  # the worker's: the agent's cost reached its cap
         self.emit = None  # watch()'s
         self.tokens, self.names, self.upstreams = {}, {}, {}  # name -> token, token -> name
@@ -200,6 +205,9 @@ class Resource:
         env = {}
         if self.world is not None and self.world.options.transport == "gateway":
             env = {"WORLD_URL": f"{self.url}/world", "WORLD_AGENT": name, "WORLD_TOKEN": token}
+        if self.board is not None and self.board.options.transport == "gateway":
+            env |= {"MSGBOARD_URL": f"{self.url}/board", "MSGBOARD_TOKEN": token,
+                    "MSGBOARD_TOKEN_HEADER": TOKEN_HEADER}
         return {"env": env, "allowed_hosts": [urlsplit(self.url).hostname],
                 "metadata": {"agent": name}}
 
@@ -269,21 +277,27 @@ class Resource:
                      and path.split("?")[0].removeprefix("/inference") in APIS.values())
         world = (path.startswith("/world/") and self.world is not None
                  and self.world.options.transport == "gateway")
-        if not (inference or world):
+        board = (path.startswith("/board/") and self.board is not None
+                 and self.board.options.transport == "gateway")
+        if not (inference or world or board):
             return self._refuse(name, path, 404, "not a gateway route")
         if self.inflight[name] >= CALLS_MAX:
             return self._refuse(name, path, 429, f"more than {CALLS_MAX} calls in flight")
         self.inflight[name] += 1
         relay = None
         try:
-            body = await _body(request, self.world.upload_max if world else INFERENCE_MAX)
+            body = await _body(request, self.world.upload_max if world
+                               else self.board.upload_max if board else INFERENCE_MAX)
             if body is None:
                 return self._refuse(name, path, 413, "request body too large")
-            if world:
+            if world or board:
                 query = scope.get("query_string", b"").decode("latin-1")
-                route = path.removeprefix("/world") + (f"?{query}" if query else "")
-                status, headers, content = await self.world.call(
-                    name, request.method, route, request.headers, body)
+                route = path.removeprefix("/world" if world else "/board") + (
+                    f"?{query}" if query else "")
+                status, headers, content = await (
+                    self.world.call(name, request.method, route, request.headers, body) if world
+                    else asyncio.to_thread(self.board.forward, name, request.method, route,
+                                           request.headers, body))
                 error = _tool_error(content) if status == 200 else None
                 (log.info if status < 400 and not error else log.warning)(
                     "gateway %s %s: %d%s, %.0f ms", name, path, status,

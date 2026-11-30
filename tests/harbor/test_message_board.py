@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import shlex
@@ -17,6 +18,7 @@ from legion.harbor.tools.runner import load_module
 TOOLS_DIR = BUILTIN / "tools"
 board_tools = load_module(TOOLS_DIR / "message_board.py")
 BoardResource = load_module(BUILTIN / "resources" / "message_board.py").Resource
+Gateway = load_module(BUILTIN / "resources" / "gateway.py").Resource
 
 
 def BoardRuntime(state_dir):
@@ -250,8 +252,9 @@ async def test_agents_get_no_hub_token_so_a_private_url_space_is_refused(
         board, tmp_path, monkeypatch):
     """A private Space's gate takes a Hub token, which agents never get. Agents that mount the
     worker's socket (docker, podman: transport unix) go through its proxy, which adds it (no rules
-    to check); agents that call the board directly (sandboxes: http) are refused at start. Made
-    public, agents post with their board token alone; the worker keeps its own."""
+    to check), and sandboxes behind the worker's gateway go through it (its rules checked; the
+    agent holds only its gateway token); agents that call the board directly (http) are refused
+    at start. Made public, agents post with their board token alone; the worker keeps its own."""
     import httpx
 
     url = "https://private-board.hf.space"
@@ -305,6 +308,32 @@ async def test_agents_get_no_hub_token_so_a_private_url_space_is_refused(
     finally:
         await proxied.stop()
         monkeypatch.delenv("MSGBOARD_SOCKET")
+    relayed = BoardResource({"url": url, "transport": "gateway", "rules": {"max_len": 30}},
+                            state_dir=tmp_path / "relayed", agents=["agent-001"], secrets=[])
+    gateway = Gateway({"port": 0}, state_dir=tmp_path / "gateway", agents=[], secrets=[])
+    gateway.board = relayed
+    try:
+        await relayed.start()
+        await gateway.start()
+        assert relayed.bind("agent-001")["env"] == {}
+        env = gateway.bind("agent-001")["env"]
+        token = relayed.credentials["agent-001"]["token"]
+        assert env == {"MSGBOARD_URL": f"{gateway.url}/board", "MSGBOARD_TOKEN": env["MSGBOARD_TOKEN"],
+                       "MSGBOARD_TOKEN_HEADER": "X-World-Token"}
+        assert token not in json.dumps(env) and "hf-gate-secret" not in json.dumps(env)
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        await asyncio.to_thread(board_tools.post, "through the gateway")
+        assert seen[-1] == ("Bearer hf-gate-secret", token)  # the gate's and the agent's own
+        with pytest.raises(BoardError, match="max_len"):  # its rules, as the socket proxy's
+            await asyncio.to_thread(board_tools.post, "x" * 31)
+        with Client(board.url, board.operator_token) as client:
+            assert client.read(client.channel_id("general"))["messages"][-1]["body"] == "through the gateway"
+    finally:
+        await gateway.stop()
+        await relayed.stop()
+        for key in ("MSGBOARD_URL", "MSGBOARD_TOKEN", "MSGBOARD_TOKEN_HEADER"):
+            monkeypatch.delenv(key, raising=False)
     resource = BoardResource({"url": url, "transport": "http"},
                              state_dir=tmp_path / "external", agents=["agent-001"], secrets=[])
     try:

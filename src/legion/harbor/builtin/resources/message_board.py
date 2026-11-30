@@ -19,14 +19,16 @@ legion's additions (lines marked `legion:`; unused options keep the upstream beh
   agent's token, which never enters the container. `threads: per_topic` is not enforced
   (message_board.post names no thread). With `transport: http` (no mounts, e.g. hf-sandbox)
   there is no proxy: the rules are not enforced, and the resource says so in its metadata and in
-  every agent's binding.
+  every agent's binding. With `transport: gateway` (sandboxes behind resources.gateway) the
+  gateway calls `forward`, the proxy's checks, so the rules hold and the agent holds only its
+  gateway token.
 - `kickoff`: posted once to the first channel at start (every worker posts it under one key).
 - `private: false` with a reused Space that is private: start fails (a private Space's gate
   would need the HF token in every agent's container).
 - Agents never get a Hub token: behind a private Space's gate, agents that mount a socket
   (transport unix) go through the rule proxy, which adds it on the worker (and checks rules
-  only if set); agents that reach the board directly (transport http, sandboxes) are refused
-  at start.
+  only if set), and so does the gateway (transport gateway); agents that reach the board
+  directly (transport http) are refused at start.
 - A worker restarted on the same state dir (local compute shares it) renames the earlier
   `operator.token` to `operator.token.<ns>` instead of failing to create it.
 """
@@ -105,7 +107,8 @@ class Options(BaseModel):
     startup_timeout_seconds: float | None = Field(default=None, gt=0)
     # legion: a board that is already up (the run's, shared by its workers), its operator token's
     # env name; comms rules, the kinds watch() emits, the kickoff text, and whether agents can
-    # mount a socket (unix) or not (http: no rule proxy)
+    # mount a socket (unix), reach the board itself (http: no rule proxy) or go through the
+    # worker's gateway (gateway: resources.gateway, which calls forward())
     url: str | None = None
     token_env: str = Field(
         default="MSGBOARD_OPERATOR_TOKEN", pattern=r"^[A-Za-z_][A-Za-z0-9_]*$"
@@ -113,7 +116,7 @@ class Options(BaseModel):
     rules: CommsRules | None = None
     wake: list[Literal["mention", "thread", "channel"]] = ["mention", "thread"]
     kickoff: str | None = None
-    transport: Literal["unix", "http"] = "unix"
+    transport: Literal["unix", "http", "gateway"] = "unix"
 
     @field_validator("channels")
     @classmethod
@@ -172,6 +175,8 @@ async def call(function, *args):
 
 
 class Resource:
+    upload_max = BODY_MAX  # legion: the gateway's cap on a board call's body
+
     def __init__(self, options, *, state_dir, agents, secrets):
         self.options = Options.model_validate(options)
         self.state_dir = state_dir
@@ -189,8 +194,10 @@ class Resource:
         self.space = self.hf_token = self.deploy_process = None
         # legion: the agents added here -> the threads each posted in (watch); rule proxies
         self.threads = {}
-        self.proxies = {}
-        self.proxy_client = self.proxy_directory = None
+        self.proxies, self.made = {}, {}  # made: what each agent posted and made (rules)
+        self.proxy_directory = None
+        # the rule proxies' and the gateway's calls as agents; an activity long-poll waits 25 s
+        self.proxy_client = httpx.Client(timeout=httpx.Timeout(60, connect=10))
         self.adding = asyncio.Lock()
         self.warning = None
         self.gated = False  # legion: a private Space's gate (start): agents go through a proxy
@@ -286,11 +293,11 @@ class Resource:
         if identity.get("role") != "admin":
             raise ValueError("Board resource requires an operator/admin token")
         self.gated = await asyncio.to_thread(self._gated)  # legion: now that the board answers
-        if self.gated and self.options.transport != "unix":
+        if self.gated and self.options.transport == "http":
             raise RuntimeError(
                 f"Board {self.url} is a private Space, whose gate takes a Hub token, and "
-                "agents never get one: agents that cannot mount this worker's proxy socket "
-                "(sandboxes, transport http) need a public Space"
+                "agents never get one: agents that reach the board themselves (transport "
+                "http) need a public Space, or the worker's gateway (transport gateway)"
             )
         await call(self.provision, self.agents)
         if self.options.kickoff:  # legion:
@@ -302,7 +309,8 @@ class Resource:
                 "url": self.url,
                 "mode": "space" if self.space else "external" if self.options.url else "local",
                 # legion: a rule proxy's socket for any board
-                "transport": "unix" if self.socket_path or self._ruled() else "http",
+                "transport": "gateway" if self.options.transport == "gateway"
+                else "unix" if self.socket_path or self._ruled() else "http",
                 "channels": self.options.channels,
                 "client_version": dist.version,
                 "client_revision": json.loads(dist.read_text("direct_url.json") or "{}")
@@ -524,6 +532,9 @@ class Resource:
 
     def bind(self, name):
         credential = self.credentials[name]
+        if self.options.transport == "gateway":  # legion: the gateway's bind gives the agent its env
+            return {"env": {}, "mounts": [], "allowed_hosts": [],
+                    "metadata": {"identity": credential["identity"]}}
         env = {"MSGBOARD_URL": self.url, "MSGBOARD_TOKEN": credential["token"]}
         mounts = []  # legion: never a Hub token (a private Space's gate): start() refused those
         hosts = [urlsplit(self.url).hostname]
@@ -689,8 +700,7 @@ class Resource:
 
     async def stop(self):
         await self.remove(list(self.proxies))  # legion: the rule proxies
-        if self.proxy_client:
-            self.proxy_client.close()
+        self.proxy_client.close()
         if self.proxy_directory:
             self.proxy_directory.cleanup()
         if self.process and self.process.returncode is None:
@@ -731,6 +741,7 @@ class Resource:
     async def remove(self, names):
         for name in names:
             self.threads.pop(name, None)
+            self.made.pop(name, None)
         proxies = [self.proxies.pop(name) for name in names if name in self.proxies]
         await asyncio.gather(*(asyncio.to_thread(server.shutdown) for server, _ in proxies))
         for server, path in proxies:
@@ -794,8 +805,6 @@ class Resource:
             return self.proxies[name][1]
         if self.proxy_directory is None:
             self.proxy_directory = tempfile.TemporaryDirectory(prefix="legion-board-rules-")
-            # an activity long-poll waits up to 25 s
-            self.proxy_client = httpx.Client(timeout=httpx.Timeout(60, connect=10))
         path = Path(self.proxy_directory.name) / f"{name}.sock"
         server = socketserver.ThreadingUnixStreamServer(str(path), self._handler(name))
         server.daemon_threads = True
@@ -805,35 +814,79 @@ class Resource:
         self.proxies[name] = (server, path)
         return path
 
-    def _handler(self, name):
-        resource, url, client = self, self.url, self.proxy_client
-        base = httpx.URL(url)
-        prefix = re.escape(base.path.rstrip("/"))
-        allowed = {method: re.compile(prefix + route) for method, route in ROUTES.items()}
+    def forward(self, name, method, path, headers, body):
+        """`name`'s board call, from its rule-proxy socket or the gateway (transport gateway): only
+        the board tools' routes, the rules if set, the gate and the agent's token added on the
+        worker. Returns (status, headers, body) to answer."""
+        base = httpx.URL(self.url)
         rules = self.options.rules
-        # shortcut: the agent's posts, last post time and channels made live in this proxy, so
+        # Checked on the URL as sent (dot segments resolved), as resources.world's proxy.
+        try:
+            target = httpx.URL(self.url + path) if path.startswith("/") else None
+        except httpx.InvalidURL:
+            target = None
+        route = ROUTES.get(method)
+        if (target is None or route is None or target.host != base.host
+                or target.port != base.port
+                or not re.fullmatch(re.escape(base.path.rstrip("/")) + route, target.path)):
+            return 403, {}, b""
+        if len(body) > BODY_MAX:
+            return 413, {}, b""
+        headers = {k: v for k, v in headers.items() if k.lower() in FORWARD_IN}
+        gate = self._gate()  # a private Space's gate: the HF token, the board's apart
+        headers.update(gate.get("headers", {}))
+        token = self.credentials[name]["token"]
+        headers[gate.get("token_header", "Authorization")] = token if gate else f"Bearer {token}"
+        kind = None
+        if method == "POST" and rules is not None:  # a gate-only proxy checks none
+            kind = "post" if target.path.endswith("/messages") else (
+                "channel" if target.path.endswith("/v1/channels") else None)
+        # shortcut: the agent's posts, last post time and channels made live on this worker, so
         # max_posts, min_post_gap and max_channels_per_agent restart when the agent moves; keep
         # them in its state if runs need that
-        made = {"posts": 0, "last_post": None, "channels": 0}
-        lock, slots = threading.Lock(), threading.BoundedSemaphore(CALLS_MAX)
+        made = self.made.setdefault(
+            name, {"posts": 0, "last_post": None, "channels": 0, "lock": threading.Lock()})
+        with made["lock"] if kind else contextlib.nullcontext():
+            try:
+                if kind:
+                    self._check(kind, body, headers, made)
+                r = self.proxy_client.request(method, target, content=body, headers=headers)
+            except Refused as exc:
+                error = {"error": {"code": "refused", "message": str(exc)}}
+                return 403, {"content-type": "application/json"}, json.dumps(error).encode()
+            except (ValueError, AttributeError, KeyError, TypeError):
+                return 400, {}, b""
+            except httpx.HTTPError as exc:
+                return 502, {}, f"board unreachable ({type(exc).__name__})".encode()
+            if kind and r.status_code == 201:  # made (200: a replayed post)
+                if kind == "post":
+                    made.update(posts=made["posts"] + 1, last_post=time.time())
+                else:
+                    made["channels"] += 1
+        return r.status_code, {k: r.headers[k] for k in FORWARD_OUT if k in r.headers}, r.content
 
-        def check(kind, body, headers):
-            """Raises Refused: the post's rules, or the channel caps (as the comms hub's)."""
-            if kind == "post":
-                sent = json.loads(body or b"{}")
-                # shortcut: message_board.post has no thread argument, so a post without
-                # reply_to starts a topic and `threads: per_topic` never refuses; enforce it
-                # when the board tools can name a thread
-                check_content(rules, sent.get("body"), sent.get("reply_to") or "new")
-                check_rate(rules, made["posts"], made["last_post"], time.time())
-            elif made["channels"] >= rules.max_channels_per_agent:
-                raise Refused("max_channels_per_agent", "you reached your channel creation limit")
-            else:
-                listed = client.get(url + "/v1/channels", headers=headers)
-                listed.raise_for_status()
-                if sum(c.get("kind") != "dm" for c in listed.json()["channels"]) >= rules.max_channels:
-                    raise Refused("max_channels",
-                                  "the channel limit is reached; join an existing channel")
+    def _check(self, kind, body, headers, made):
+        """Raises Refused: the post's rules, or the channel caps (as the comms hub's)."""
+        rules = self.options.rules
+        if kind == "post":
+            sent = json.loads(body or b"{}")
+            # shortcut: message_board.post has no thread argument, so a post without
+            # reply_to starts a topic and `threads: per_topic` never refuses; enforce it
+            # when the board tools can name a thread
+            check_content(rules, sent.get("body"), sent.get("reply_to") or "new")
+            check_rate(rules, made["posts"], made["last_post"], time.time())
+        elif made["channels"] >= rules.max_channels_per_agent:
+            raise Refused("max_channels_per_agent", "you reached your channel creation limit")
+        else:
+            listed = self.proxy_client.get(self.url + "/v1/channels", headers=headers)
+            listed.raise_for_status()
+            if sum(c.get("kind") != "dm" for c in listed.json()["channels"]) >= rules.max_channels:
+                raise Refused("max_channels",
+                              "the channel limit is reached; join an existing channel")
+
+    def _handler(self, name):
+        resource = self
+        slots = threading.BoundedSemaphore(CALLS_MAX)
 
         class Handler(http.server.BaseHTTPRequestHandler):
             timeout = 60  # a client that stops sending or reading
@@ -850,29 +903,7 @@ class Resource:
                 finally:
                     slots.release()
 
-            def reply(self, status, body, headers=()):
-                self.send_response(status)
-                for key, value in headers:
-                    self.send_header(key, value)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def refuse(self, message):
-                error = {"error": {"code": "refused", "message": message}}
-                self.reply(403, json.dumps(error).encode(), [("Content-Type", "application/json")])
-
             def forward(self):
-                # Checked on the URL as sent (dot segments resolved), as resources.world's proxy.
-                try:
-                    target = httpx.URL(url + self.path) if self.path.startswith("/") else None
-                except httpx.InvalidURL:
-                    target = None
-                route = allowed.get(self.command)
-                if (target is None or route is None or target.host != base.host
-                        or target.port != base.port or not route.fullmatch(target.path)):
-                    self.send_error(403)
-                    return
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
                 except ValueError:
@@ -880,38 +911,14 @@ class Resource:
                 if not 0 <= length <= BODY_MAX:
                     self.send_error(413 if length > 0 else 400)
                     return
-                body = self.rfile.read(length)
-                headers = {k: v for k, v in self.headers.items() if k.lower() in FORWARD_IN}
-                gate = resource._gate()  # a private Space's gate: the HF token, the board's apart
-                headers.update(gate.get("headers", {}))
-                token = resource.credentials[name]["token"]
-                headers[gate.get("token_header", "Authorization")] = (
-                    token if gate else f"Bearer {token}")
-                kind = None
-                if self.command == "POST" and rules is not None:  # a gate-only proxy checks none
-                    kind = "post" if target.path.endswith("/messages") else (
-                        "channel" if target.path.endswith("/v1/channels") else None)
-                with lock if kind else contextlib.nullcontext():
-                    try:
-                        if kind:
-                            check(kind, body, headers)
-                        r = client.request(self.command, target, content=body, headers=headers)
-                    except Refused as exc:
-                        self.refuse(str(exc))
-                        return
-                    except (ValueError, AttributeError, KeyError, TypeError):
-                        self.send_error(400)
-                        return
-                    except httpx.HTTPError as exc:
-                        self.send_error(502, f"board unreachable ({type(exc).__name__})")
-                        return
-                    if kind and r.status_code == 201:  # made (200: a replayed post)
-                        if kind == "post":
-                            made.update(posts=made["posts"] + 1, last_post=time.time())
-                        else:
-                            made["channels"] += 1
-                self.reply(r.status_code, r.content,
-                           [(k, r.headers[k]) for k in FORWARD_OUT if k in r.headers])
+                status, headers, body = resource.forward(
+                    name, self.command, self.path, self.headers, self.rfile.read(length))
+                self.send_response(status)
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
             do_GET = do_POST = do_PUT = do_DELETE = forward
 

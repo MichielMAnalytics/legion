@@ -14,7 +14,8 @@ def _client():
     # As message_board.py's: a tool module cannot import another one from the bundle.
     socket_path = os.environ.get("MSGBOARD_SOCKET")
     transport = httpx.HTTPTransport(uds=socket_path) if socket_path else None
-    return Client.from_env(transport=transport, timeout=10, max_retries=10)
+    header = {"token_header": h} if (h := os.environ.get("MSGBOARD_TOKEN_HEADER")) else {}
+    return Client.from_env(transport=transport, timeout=10, max_retries=10, **header)
 
 
 def react(message_id: int, emoji: str, channel: str = "general") -> dict:
