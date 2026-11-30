@@ -52,8 +52,9 @@ def context_window(inference: Inference, model: str, listings: Mapping[str, Any]
     """The context window `model` is served with on `inference` (its block named `block`), from
     each endpoint's `GET /models` reply (`listings`, by URL): the smallest over the servers or
     router providers a request may reach, `inference.context_window` for one that reports none.
-    Raises InferenceError, naming what is served when the model is not, or the server or
-    provider that reports no window when there is no fallback."""
+    Raises InferenceError, naming what is served when the model is not, the server or
+    provider that reports no window when there is no fallback, or a `max_output_tokens` the
+    window cannot hold."""
     windows = []
     for where, window in served_windows(inference, model, listings):
         window = window or inference.context_window
@@ -61,6 +62,9 @@ def context_window(inference: Inference, model: str, listings: Mapping[str, Any]
             raise InferenceError(f"{where} reports no context window for {model!r}: set "
                                  f"{block}.context_window")
         windows.append(window)
+    # the block's own context_window was checked by the spec; the served one may be smaller
+    if error := max_output_error(inference.max_output_tokens, min(windows)):
+        raise InferenceError(f"{block}.{error}")
     return min(windows)
 
 
@@ -186,6 +190,10 @@ def check(spec: SwarmSpec, secrets: Mapping[str, str],
                 # Codex and Claude Code call their provider's API: no keyless or logged-in default
                 raise InferenceError(f"{where}: {harness} needs the secret "
                                      f"{r.inference.key_env}, which is not set on the controller")
+            if harness not in (None, "pi") and r.inference.max_output_tokens is not None:
+                # compile refuses it too; a swarm spec put to the API directly comes here
+                raise InferenceError(f"{where}: {r.provider_name}.max_output_tokens is Pi's "
+                                     f"maxTokens; harness {harness} does not take it")
             old = previous.types[name].resolved_model if previous and name in previous.types else None
             if (old is not None and old.context_window and (old.inference.held(), old.model_id)
                     == (r.inference.held(), r.model_id)):
@@ -207,6 +215,3 @@ def check(spec: SwarmSpec, secrets: Mapping[str, str],
                 hint = (f" ({r.inference.key_env} is not set on the controller)"
                         if r.inference.key_env and key is None and "HTTP 401" in str(e) else "")
                 raise InferenceError(f"{where}: {e}{hint}") from None
-            # the block's own context_window was checked by the spec; the served one may be smaller
-            if error := max_output_error(r.inference.max_output_tokens, r.context_window):
-                raise InferenceError(f"{where}: inference.{error}")

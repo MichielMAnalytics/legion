@@ -450,9 +450,10 @@ inference:
 ```
 
 It must leave 4096 tokens of the context window for the input: the spec checks it against its
-own `context_window`, the apply against the window the model is served with (pinned as above),
-and refuses a value that does not fit. Pi also lowers each request to the room the conversation
-leaves. Only Pi takes it: a Codex or Claude Code role that sets it is refused at launch.
+own `context_window`, the apply and preflight against the window the model is served with
+(pinned as above), and a value that does not fit is refused before any probe call. Pi also
+lowers each request to the room the conversation leaves. Only Pi takes it: a Codex or Claude
+Code role or type that sets it is refused at launch and at apply.
 Preflight keeps its small probe (1024 tokens), so it does not check that a provider accepts the
 larger value. `loop.while.agent_output_tokens` is checked between loop prompts, so one turn can
 go past it by up to `max_output_tokens` per model call.

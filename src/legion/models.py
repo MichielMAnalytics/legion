@@ -252,9 +252,13 @@ def max_output_error(max_output_tokens: int | None, window: int | None) -> str |
     room = window - OUTPUT_MARGIN_TOKENS
     if max_output_tokens <= room:
         return None
+    if room < 1:
+        return (f"max_output_tokens: the {window}-token context window leaves no room for output "
+                f"after {OUTPUT_MARGIN_TOKENS} tokens for the input: use a model with a larger "
+                "window, or leave max_output_tokens unset")
     return (f"max_output_tokens {max_output_tokens} does not fit the {window}-token context "
-            f"window: keep it at most {max(room, 0)} (the window minus {OUTPUT_MARGIN_TOKENS} "
-            "tokens for the input)")
+            f"window: keep it at most {room} (the window minus {OUTPUT_MARGIN_TOKENS} tokens "
+            "for the input)")
 
 
 # Pi's wire APIs (Harbor's ModelApiFormat), as `inference.api_format` names them
@@ -287,7 +291,7 @@ class Inference(BaseModel):
     context_window: int | None = Field(default=None, ge=1)  # tokens, when the server reports none
     # Pi's `maxTokens` (the most output tokens per model call); None: Pi's default, 16384.
     # Pi harness only; at most the context window minus OUTPUT_MARGIN_TOKENS
-    max_output_tokens: int | None = Field(default=None, ge=1)
+    max_output_tokens: int | None = Field(default=None, ge=1, strict=True)  # `true` is no 1
     # urls only: scrape each server's vLLM `/metrics` into the health snapshots (docs/health.md)
     metrics: bool = False
     # Pi's `--thinking` level; None: Pi's default

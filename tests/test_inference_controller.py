@@ -323,13 +323,18 @@ async def test_apply_pins_the_routers_context_window(store, clock, hf_router, wi
     assert st["status"]["providers"]["inference"]["models"] == {"Qwen/Qwen3.8-27B": window}
 
 
-async def test_apply_refuses_max_output_tokens_beyond_the_served_window(store, clock):
+@pytest.mark.parametrize("own", [False, True])
+async def test_apply_refuses_max_output_tokens_beyond_the_served_window(store, clock, own):
     """The spec checks `max_output_tokens` against its own `context_window`; the apply against
-    the window the model is served with (here cerebras's 65536)."""
+    the window the model is served with (here cerebras's 65536), naming the block."""
+    block = {"hf_router": {"provider": "cerebras"}, "max_output_tokens": 65536}
+    spec = (pspec(ROUTER, worker={**HB, "model": "Qwen/Qwen3.8-27B", "inference": block}) if own
+            else one(block))
     async with checked(store, clock, ROUTER_TOOLS) as c:
-        r = await put(c, one({"hf_router": {"provider": "cerebras"}, "max_output_tokens": 65536}))
+        r = await put(c, spec)
     assert r.status_code == 400, r.text
-    assert ("inference.max_output_tokens 65536 does not fit the 65536-token context window: "
+    name = "types.worker.inference" if own else "inference"
+    assert (f"{name}.max_output_tokens 65536 does not fit the 65536-token context window: "
             "keep it at most 61440") in r.json()["detail"]
 
 
@@ -730,6 +735,32 @@ async def test_a_native_harness_needs_its_key_on_the_controller(store, clock):
                                      headers={"Authorization": f"Bearer {TOKEN}"}) as c:
             r = await put(c, pspec(ROUTER, codex=native_type))
         assert r.status_code == 400 and "needs the secret OPENAI_KEY" in r.json()["detail"]
+
+
+async def test_max_output_tokens_is_refused_for_a_native_harness(store, clock):
+    """Pi's maxTokens: a Codex type that sets it is refused, not silently ignored (compile
+    refuses it too; this is a swarm spec put to the API directly)."""
+    codex = native("codex", "m", "https://api.openai.com/v1", "OPENAI_KEY")
+    codex["inference"]["max_output_tokens"] = 8192
+    app = create_app(store, TOKEN, clock=clock, secret_source={"OPENAI_KEY": "k"},
+                     inference_transport=fake_models.transport())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t",
+                                 headers={"Authorization": f"Bearer {TOKEN}"}) as c:
+        r = await put(c, pspec(ROUTER, codex=codex))
+    assert r.status_code == 400
+    assert r.json()["detail"].endswith("types.codex.inference.max_output_tokens is Pi's maxTokens; "
+                                       "harness codex does not take it")
+
+
+async def test_preflight_fails_a_max_output_tokens_the_window_cannot_hold(preflight_client):
+    """Before any probe call: the served window (the fake's 32768) leaves less than asked."""
+    fake, seen = fake_provider()
+    spec = pspec({**FAKE_GPU, "max_output_tokens": 30000}, pixel={**HB, "model": "Qwen/Small"})
+    async with await preflight_client(fake, SECRETS) as c:
+        [x] = (await c.post("/swarms/p/preflight", json=spec.model_dump(mode="json"))).json()["results"]
+    assert not x["ok"] and x["error"].startswith(
+        "inference.max_output_tokens 30000 does not fit the 32768-token context window")
+    assert not seen  # no chat request
 
 
 @pytest.mark.parametrize("namespace", ["", "huggingface"])
