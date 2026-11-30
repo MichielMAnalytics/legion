@@ -16,6 +16,8 @@ needs, what it costs and how to launch it.
 - [s3-maze](s3-maze/spec.yaml): agents search their own copies of one tree of rooms for its exit ([docs](../docs/tasks.md#s3-maze)).
 - [smallmath](smallmath/README.md): teams solve exact-integer math tasks with difficulty-stratified scoring.
 
+Shared math-evaluation helpers live alongside those three folders: `math_eval_common.py` (shared `legion.results` loading, judge caching/retries, and paired solo-vs-team aggregation) and `qed-nano-prompts/` (vendored Apache-2.0 QED-Nano judge prompt templates, license, and notice).
+
 ## What goes in a folder
 
 Everything legion-specific for one experiment lives in `experiments/<exp>/`; the dataset it runs

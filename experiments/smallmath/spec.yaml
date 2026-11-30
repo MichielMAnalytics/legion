@@ -27,8 +27,6 @@ tools: [message_board.post, message_board.read, message_board.wait]
 environment:
   backend: ${ENV_BACKEND:-podman}
 workers:
-  env:
-    LEGION_RESULTS_DIR: ${RESULTS_DIR:-./results}
   agents_per_worker: 4
   turn_timeout: ${TURN_TIMEOUT:-6m}
 loop:
@@ -44,7 +42,7 @@ loop:
     until_from: first_turn
     quiet: 90s
     max_rounds: 100
-    agent_output_tokens: 32768
+    agent_output_tokens: ${AGENT_OUTPUT_TOKENS:-32768}
   final:
     prompt: "The run is ending. Make sure /app/answer.txt holds just your final answer, then stop."
 limits:

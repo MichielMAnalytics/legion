@@ -16,8 +16,6 @@ agents:
 environment:
   backend: ${ENV_BACKEND:-podman}
 workers:
-  env:
-    LEGION_RESULTS_DIR: ${RESULTS_DIR:-./results}
   agents_per_worker: 1
   turn_timeout: 30m
 limits:

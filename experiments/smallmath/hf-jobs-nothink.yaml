@@ -27,8 +27,6 @@ tools: [message_board.post, message_board.read, message_board.wait]
 environment:
   backend: hf-sandbox
 workers:
-  env:
-    LEGION_RESULTS_DIR: ${RESULTS_DIR:-./results}
   agents_per_worker: 4
   turn_timeout: 6m
 loop:
@@ -41,7 +39,6 @@ loop:
     max: null
   while:
     until: 30m
-    until_from: first_turn
     quiet: 90s
     max_rounds: 100
     agent_output_tokens: 32768

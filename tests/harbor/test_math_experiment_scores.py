@@ -70,7 +70,7 @@ def test_answer_aggregation_latest_ties_and_missing(tmp_path):
     trial(tmp_path, task, "agent-2", "3", 1)
     trial(tmp_path, task, "agent-3", "7", 0)
     result = mod.score([tmp_path], answer_args())
-    assert result["solo"] == {"count": 3, "mean": 2 / 3}
+    assert result["individual"] == {"count": 3, "mean": 2 / 3}
     assert result["teams"][0]["maj_at_n"] == result["teams"][0]["best_of_n"] == 1
     trial(tmp_path, task, "agent-4", "7", 0)
     result = mod.score([tmp_path], answer_args())
@@ -116,9 +116,9 @@ def test_smallmath_levels_and_integer_votes(tmp_path):
     result = mod.score([tmp_path], manifest)
     assert result["teams"][0]["task"] == "smallmath/" + task
     assert result["teams"][0]["task_id"] == task
-    assert result["levels"]["6"]["solo"]["mean"] == 2 / 3
+    assert result["levels"]["6"]["individual"]["mean"] == 2 / 3
     assert result["levels"]["6"]["maj_at_n"]["mean"] == 1
-    assert result["levels"]["1"]["solo"]["mean"] is None
+    assert result["levels"]["1"]["individual"]["mean"] is None
     manifest.write_text('{"tasks": []}')
     with pytest.raises(ValueError, match="difficulty"):
         mod.score([tmp_path], manifest)
@@ -131,12 +131,13 @@ def test_proof_openai_grades_and_aggregates(tmp_path, monkeypatch):
     for name, proof in [("a", "A proof"), ("b", "A proof"), ("c", "Another proof")]:
         trial(tmp_path, "pb-basic-001", name, reward=1, proof=proof)
     route = respx.post("https://judge/v1/chat/completions").mock(side_effect=[
-        openai_reply(f"analysis <points>{n} out of 7</points>") for n in (1, 6, 7)])
+        openai_reply(f"analysis <points>{n} out of 7</points>") for n in (1, 7)])
     records = mod.score([tmp_path], proof_args(selected_agent="a"))
-    assert route.call_count == 3
+    # Identical proofs ("a" and "b") reuse the cached verdict, making 2 judge calls instead of 3.
+    assert route.call_count == 2
     assert records[0]["percent_of_7"] == 100 / 7
     team = records[-1]
-    assert (team["mean"], team["max"], team["consensus"], team["selected"]) == (14 / 3, 7, 3.5, 1)
+    assert (team["mean"], team["max"], team["consensus"], team["selected"]) == (3.0, 7, 1.0, 1)
     prompt = json.loads(route.calls[0].request.content)["messages"][0]["content"]
     template = (ROOT / "qed-nano-prompts/proofbench.txt").read_text()
     assert prompt == template.format(problem_statement="P", solution="S", guidelines="G",
@@ -250,7 +251,7 @@ def test_score_cli_json(tmp_path):
     output = subprocess.run([sys.executable, str(ROOT / "smallmath/score.py"),
                              str(tmp_path / "result"), "--manifest", str(manifest)],
                             check=True, capture_output=True, text=True)
-    assert json.loads(output.stdout)["overall"]["solo"]["mean"] == 1
+    assert json.loads(output.stdout)["overall"]["individual"]["mean"] == 1
 
 
 def test_latest_completion_wins_over_attempt_after_worker_restart(tmp_path):
@@ -408,11 +409,11 @@ def test_proof_comparison_solo_and_team(tmp_path, monkeypatch):
     roots = []
     for idx in range(4):
         root = tmp_path / f"solo-{idx}"
-        trial(root, "pb-basic-001", "a", proof="proof", reward=1)
+        trial(root, "pb-basic-001", "a", proof=f"solo proof {idx}", reward=1)
         roots.append(root)
     team = tmp_path / "team"
     for idx in range(4):
-        trial(team, "pb-basic-001", f"a{idx}", proof="proof", reward=1)
+        trial(team, "pb-basic-001", f"a{idx}", proof=f"team proof {idx}", reward=1)
     respx.post("https://judge/v1/chat/completions").mock(side_effect=[
         openai_reply(f"<points>{n} out of 7</points>") for n in (1, 1, 6, 7, 1, 1, 6, 7)])
     records = mod.score([*roots, team], proof_args())
@@ -461,11 +462,11 @@ def test_selected_team_agent_with_mixed_solo_and_team(tmp_path, monkeypatch):
     solo_roots = []
     for idx in range(2):
         root = tmp_path / f"solo-{idx}"
-        trial(root, "pb-basic-001", "agent-001", proof="solo proof", reward=1)
+        trial(root, "pb-basic-001", "agent-001", proof=f"solo proof {idx}", reward=1)
         solo_roots.append(root)
     team_root = tmp_path / "team"
     for idx in range(1, 5):
-        trial(team_root, "pb-basic-001", f"agent-{idx:03d}", proof="team proof", reward=1)
+        trial(team_root, "pb-basic-001", f"agent-{idx:03d}", proof=f"team proof {idx}", reward=1)
     respx.post("https://judge/v1/chat/completions").mock(side_effect=[
         openai_reply(f"<points>{n} out of 7</points>") for n in (1, 0, 1, 6, 7, 6)])
     records = mod.score([*solo_roots, team_root], proof_args(selected_agent="agent-002"))
@@ -1059,7 +1060,7 @@ def test_answerbench_loads_local_bundle_and_excludes_worker_replaced(tmp_path):
     assert result["teams"][0]["swarm"] == "good-team"
     assert result["teams"][0]["outcome"] == "completed"
     assert result["teams"][0]["board_posts"] == 3
-    assert result["solo"] == {"count": 2, "mean": 1.0}
+    assert result["individual"] == {"count": 2, "mean": 1.0}
     assert len(result["excluded_runs"]) == 1
     assert result["excluded_runs"][0]["swarm"] == "bad-team"
     assert result["excluded_runs"][0]["outcome"] == "worker_replaced"
@@ -1083,7 +1084,9 @@ def test_proofbench_skips_judge_for_excluded_legion_runs(tmp_path, monkeypatch):
     route = respx.post("https://judge/v1/chat/completions").mock(
         return_value=openai_reply("Good proof. <points>7 out of 7</points>"))
     records = mod.score([good, preempted], proof_args())
-    assert route.call_count == 2
+    # Both agents of `good` share identical proof text (1 cached call); `preempted` is never judged.
+    assert route.call_count == 1
+    assert "Should never be judged." not in route.calls[0].request.content.decode("utf-8")
     teams = [r for r in records if r["type"] == "team"]
     excluded = [r for r in records if r["type"] == "excluded"]
     assert len(teams) == 1
@@ -1117,3 +1120,205 @@ def test_legion_run_ignores_incomplete_earlier_trial_and_mixes_with_raw_root(tmp
     assert result["excluded_runs"] == []
     assert len(result["teams"]) == 2
     assert result["overall"]["maj_at_n"] == {"count": 2, "mean": 1.0}
+
+
+def test_raw_tree_with_workers_records_is_refused(tmp_path):
+    mod = module("smallmath")
+    trial(tmp_path, "smallmath-0015", "agent-001", "83", 1)
+    workers_dir = tmp_path / "swarm" / "_workers" / "w0"
+    workers_dir.mkdir(parents=True)
+    (workers_dir / f"{1:032x}.json").write_text('{"worker": "w0", "exit": "preempted"}')
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"tasks": [{"task": "smallmath-0015", "level": 6}]}))
+    with pytest.raises(ValueError, match="_workers/"):
+        mod.score([tmp_path], manifest)
+
+
+def test_nested_sweep_layout_mixed_sources_and_setup_failed_receipt(tmp_path):
+    mod = module("smallmath")
+    task = "smallmath/smallmath-0015"
+    root = tmp_path / "mixed"
+    # Nested `legion sweep --root` layout: <root>/<cell>/<run_id>-rN/
+    cell = root / "cell-1"
+    failed_setup = cell / "cell-1-r1"
+    failed_setup.mkdir(parents=True)
+    (failed_setup / "attempt.json").write_text(json.dumps({
+        "run_id": "cell-1", "attempt": 1, "phase": "setup_failed",
+    }))
+    _write_slurm_run(
+        cell / "cell-1-r2", "cell-1-r2", task,
+        {"agent-001": ("83", 1), "agent-002": ("83", 1)},
+        worker_exit="drained",
+        attempt={"run_id": "cell-1", "attempt": 2, "phase": "completed"},
+    )
+    # Co-located local bundle and raw trial tree under the same root
+    _write_local_bundle(root, "local-solo", task, {"agent-001": ("83", 1)})
+    trial(root / "raw-solo", "smallmath-0015", "agent-001", "83", 1)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"tasks": [{"task": "smallmath-0015", "level": 6}]}))
+    result = mod.score([root], manifest)
+    assert len(result["teams"]) == 3
+    assert len(result["excluded_runs"]) == 1
+    assert result["excluded_runs"][0]["run_id"] == "cell-1"
+    assert result["excluded_runs"][0]["attempt"] == 1
+
+
+def test_dedupe_resolved_roots_and_duplicate_run_id(tmp_path):
+    mod = module("smallmath")
+    task = "smallmath/smallmath-0015"
+    folder = tmp_path / "solo-dir"
+    bundle = _write_local_bundle(folder, "solo-a", task, {"agent-001": ("83", 1)})
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"tasks": [{"task": "smallmath-0015", "level": 6}]}))
+    # Passing folder + its own bundle + bundle again scores it exactly once
+    result = mod.score([folder, bundle, bundle], manifest)
+    assert len(result["teams"]) == 1
+
+    # Duplicate completed run_id across different attempts keeps the latest attempt
+    r1 = _write_slurm_run(
+        tmp_path / "dup-r1", "dup-r1", task, {"agent-001": ("0", 0)},
+        attempt={"run_id": "dup", "attempt": 1, "phase": "completed"},
+    )
+    r2 = _write_slurm_run(
+        tmp_path / "dup-r2", "dup-r2", task, {"agent-001": ("83", 1)},
+        attempt={"run_id": "dup", "attempt": 2, "phase": "completed"},
+    )
+    res = mod.score([r1, r2], manifest)
+    assert len(res["teams"]) == 1 and res["teams"][0]["attempt"] == 2
+    assert len(res["excluded_runs"]) == 1 and res["excluded_runs"][0]["outcome"] == "superseded"
+
+    # Two distinct completed standalone runs sharing (run_id, attempt=0) raise
+    dup_a = _write_slurm_run(tmp_path / "same-a", "same-name", task, {"agent-001": ("83", 1)})
+    dup_b = _write_slurm_run(tmp_path / "same-b", "same-name", task, {"agent-001": ("83", 1)})
+    with pytest.raises(ValueError, match="Duplicate completed run_id"):
+        mod.score([dup_a, dup_b], manifest)
+
+
+@respx.mock
+def test_answerbench_judge_disk_cache_strips_harness_text_and_handles_grader_error(tmp_path, monkeypatch):
+    mod = module("imo-answerbench")
+    monkeypatch.setenv("TEST_JUDGE_KEY", "test")
+    task = "imo-bench-algebra-002"
+    for agent in ("agent-001", "agent-002", "agent-003", "agent-004"):
+        vdir = trial(tmp_path / "team", task, agent, "x + x", 0)
+        if agent == "agent-004":
+            (vdir / "grade.json").write_text(json.dumps({"why": "grader error: timeout"}))
+    refs = tmp_path / "refs"
+    refs.mkdir()
+    (refs / f"{task}.json").write_text(json.dumps({"kind": "literal", "answer": "2x"}))
+    (refs / f"{task}.md").write_text(
+        "# Problem\n\nCompute $x + x$.\n\n"
+        "Write your final answer as a short answer in `/app/answer.txt`.\n"
+        "For this task the verifier compares normalized notation literally; equivalent reformulations may be rejected.\n"
+    )
+    cache_file = tmp_path / "judge-cache.jsonl"
+    route = respx.post("https://judge/v1/chat/completions").mock(
+        return_value=openai_reply(r"\boxed{Correct}"))
+    args = answer_args(judge=True, reference_dir=str(refs), judge_cache=str(cache_file))
+    result = mod.score([tmp_path / "team"], args)
+    # 3 non-errored teammates share identical prompt -> exactly 1 API call; grader-error row flagged, not aborted
+    assert route.call_count == 1
+    assert cache_file.is_file()
+    sent = json.loads(route.calls[0].request.content)["messages"][0]["content"]
+    assert "Compute $x + x$." in sent
+    assert "# Problem" not in sent
+    assert "Write your final answer" not in sent
+    assert "equivalent reformulations may be rejected" not in sent
+    assert result["grader_errors"] == 1
+    assert result["teams"][0]["grader_errors"] == 1
+    # agent-004 was flagged as grader_error (correct=0) while agent-001..003 got 1 -> reported per-team conflict
+    assert result["teams"][0]["grade_conflict"] is True
+    assert result["teams"][0]["maj_at_n"] is None
+
+    # Re-run reuses the disk cache with 0 additional HTTP calls
+    mod.score([tmp_path / "team"], args)
+    assert route.call_count == 1
+
+
+@respx.mock
+def test_proofbench_compare_skips_excluded_none_task_id_and_uses_disk_cache(tmp_path, monkeypatch):
+    mod = module("imo-proofbench")
+    monkeypatch.setenv("TEST_JUDGE_KEY", "test")
+    good = _write_slurm_run(
+        tmp_path / "good", "pb-good", "imo-proofbench/pb-basic-001",
+        {"agent-001": (None, 1), "agent-002": (None, 1)},
+        worker_exit="drained", proof="Shared proof text.",
+    )
+    # Receipt-only failed attempt yields task_id=None in excluded record
+    failed = tmp_path / "failed"
+    failed.mkdir()
+    (failed / "attempt.json").write_text(json.dumps({
+        "run_id": "pb-fail", "attempt": 1, "phase": "setup_failed",
+    }))
+    cache_file = tmp_path / "pb-cache.jsonl"
+    route = respx.post("https://judge/v1/chat/completions").mock(
+        return_value=openai_reply("<points>7 out of 7</points>"))
+    args = proof_args(judge_cache=str(cache_file))
+    records = mod.score([good, failed], args)
+    assert route.call_count == 1
+    comparison = mod.compare_proof(records, k=4)
+    # No TypeError on task_id=None; excluded-only tasks emit no phantom comparison row; n=2 skipped
+    comp_tasks = [r for r in comparison if r["type"] == "comparison"]
+    assert [r["task_id"] for r in comp_tasks] == ["pb-basic-001"]
+    assert comparison[-1]["skipped_team_sizes"] == {"2": 1}
+    # Second run hits disk cache with 0 API calls
+    mod.score([good, failed], args)
+    assert route.call_count == 1
+
+
+def test_paired_headline_aggregates_and_skipped_team_sizes(tmp_path):
+    mod = module("imo-answerbench")
+    # Task 1: 4 solos (pass@1=0.25, indep maj=0) + 1 team of 4 (maj=1) -> paired
+    roots = []
+    for i in range(4):
+        r = tmp_path / f"t1-solo-{i}"
+        trial(r, "imo-bench-algebra-001", "a", "1" if i == 0 else "2", int(i == 0))
+        roots.append(r)
+    t1_team = tmp_path / "t1-team"
+    for i in range(4):
+        trial(t1_team, "imo-bench-algebra-001", f"a{i}", "1", 1)
+    roots.append(t1_team)
+    # Task 2: only a team of 4 (maj=0) -> unpaired
+    t2_team = tmp_path / "t2-team"
+    for i in range(4):
+        trial(t2_team, "imo-bench-algebra-002", f"a{i}", "9", 0)
+    roots.append(t2_team)
+    # Task 3: only 3 solos (pass@1=1.0) + 1 team of 3 (skipped size) -> unpaired
+    for i in range(3):
+        r = tmp_path / f"t3-solo-{i}"
+        trial(r, "imo-bench-algebra-003", "a", "5", 1)
+        roots.append(r)
+    t3_team3 = tmp_path / "t3-team3"
+    for i in range(3):
+        trial(t3_team3, "imo-bench-algebra-003", f"a{i}", "5", 1)
+    roots.append(t3_team3)
+
+    comp = mod.score(roots, answer_args())["comparison"]
+    assert comp["skipped_team_sizes"] == {"3": 1}
+    # Overall is unpaired (solo_pass_at_1 = mean(0.25, 1.0)=0.625, team_maj = mean(1.0, 0.0)=0.5)
+    assert comp["overall"]["solo_pass_at_1"] == {"count": 2, "mean": 0.625}
+    assert comp["overall"]["team_maj_at_k"] == {"count": 2, "mean": 0.5}
+    # Paired includes ONLY task 1 (where both >=4 solos and N=4 team exist)
+    assert comp["paired"]["solo_pass_at_1"] == {"count": 1, "mean": 0.25}
+    assert comp["paired"]["indep_maj_at_k"] == {"count": 1, "mean": 0.0}
+    assert comp["paired"]["team_maj_at_k"] == {"count": 1, "mean": 1.0}
+
+
+@respx.mock
+def test_judge_honours_retry_after_and_longer_429_backoff(monkeypatch):
+    module("imo-answerbench")
+    import math_eval_common
+
+    monkeypatch.setenv("TEST_JUDGE_KEY", "test")
+    route = respx.post("https://judge/v1/chat/completions").mock(side_effect=[
+        httpx.Response(429, headers={"Retry-After": "12"}),
+        httpx.Response(429),
+        httpx.Response(503, headers={"Retry-After": "999"}),
+        openai_reply(r"\boxed{Correct}"),
+    ])
+    delays = []
+    out = math_eval_common.judge_text("p", "m", "https://judge/v1", "TEST_JUDGE_KEY",
+                                      sleep=delays.append)
+    assert out == r"\boxed{Correct}"
+    assert route.call_count == 4
+    assert delays == [12.0, 4, math_eval_common.MAX_RETRY_AFTER_S]

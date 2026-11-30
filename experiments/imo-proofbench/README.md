@@ -6,102 +6,84 @@ Adapted from Google DeepMind and IMO-Bench authors’ IMO-ProofBench v2. Softwar
 
 ## Network backend
 
-The pinned Harbor tasks require `network_mode = "allowlist"` for both the agent and verifier. Until HF Sandbox enforces allowlists ([huggingface/legion#140](https://github.com/huggingface/legion/issues/140)), use the URL specs with their default `podman` backend on Slurm or local compute, or set `ENV_BACKEND=docker` for local compute. The standalone `hf-jobs-*.yaml` examples currently select `hf-sandbox` and cannot enforce this task requirement; use the URL specs with a compatible backend and a reachable model server instead.
+The pinned Harbor tasks require `network_mode = "allowlist"` for both the agent and verifier. Harbor 0.25.0 **refuses** these tasks on `hf-sandbox` (`network_mode='allowlist' is not supported by HF_SANDBOX`, tracked in [huggingface/legion#140](https://github.com/huggingface/legion/issues/140)). Use `spec.yaml` and `solo.yaml` with `podman` (default) or local `ENV_BACKEND=docker`, pointing `SERVER_URL` at a reachable model server. Use `hf-jobs-nothink.yaml` and `hf-jobs-thinking.yaml` only with `legion serve` to start a model server until `#140` lands; do not pass `hf-jobs-*.yaml` directly to `legion launch`.
 
 ## Prerequisites and cost
 
-Install Legion with `uv sync --all-extras`. Set `HF_TOKEN` to a token able to read the dataset, run Jobs, and create and manage a board Space; set `HF_INFERENCE_TOKEN` to a separate token that can access the model endpoint and read the Job's namespace. Never use the infrastructure token as the agents' inference key. See [mini-swarm's token setup](../mini-swarm/README.md#tokens) and [billing](../../docs/billing.md).
+Install Legion with `uv sync --all-extras`. Set `HF_TOKEN` to a token able to read the dataset (and run HF Jobs when using `legion serve`); set `HF_INFERENCE_TOKEN` to a separate token that can access the model endpoint and HF Router judge. Never use the infrastructure token as the agents' inference key. See [mini-swarm's token setup](../mini-swarm/README.md#tokens) and [billing](../../docs/billing.md).
 
-Each team run uses four task environments and a board; each solo uses one environment and no board. The HF Sandbox variants would use CPU sandboxes and a public board Space, but do not enforce the task allowlists described above. Standalone specs also start an `h200` model Job. Both the GPU startup and the run are billed; the team loop can run 30 minutes, and server startup can take several minutes. The mini-swarm example estimates $5/hour for `h200`; check current prices and sandbox/endpoint charges before launching. A shared server remains billed until stopped. Use a fresh board and results directory for each run; the board Space persists after the run. These revised specs have not yet been validated in a live run.
+Each team run uses four task containers and a local board; each solo run uses one container and no board. A shared `h200` server started with `legion serve` remains billed until stopped (check current pricing before launching). Team runs stop once every agent has been idle with nothing pending for `90s` (`while.quiet: 90s`), or `30m` after the first turn (`while.until: 30m`, `while.until_from: first_turn`), plus up to `2 × turn_timeout` for an in-flight turn and the final submission round (maximum team phase: `42m` at 6m turns, `90m` at 30m thinking turns).
 
-## Judge and cluster notes
+## Judge and thinking notes
 
-For AnswerBench and ProofBench scoring, the default open-weight judge is `moonshotai/Kimi-K3.1-Pro` on the HF Router (`https://router.huggingface.co/v1`, `HF_INFERENCE_TOKEN`); SmallMath itself uses its offline verifier. For a Gemini reference judge, use `--provider gemini` (default model `gemini-3.1-pro-preview`) with `GEMINI_API_KEY` or, if it is unset or empty, `GOOGLE_API_KEY`. Phase 1 cluster validation reported agreement with Gemini on 60/60 ProofBench and 86/86 AnswerBench cases, and the best open-weight MAE on human-graded IMO-GradingBench.
+The default open-weight judge is `moonshotai/Kimi-K3.1-Pro` on the HF Router (`https://router.huggingface.co/v1`, `HF_INFERENCE_TOKEN`). For a Gemini reference judge, use `--provider gemini` (default model `gemini-3.1-pro-preview`) with `GEMINI_API_KEY` or, if unset/empty, `GOOGLE_API_KEY`.
 
-The Phase 1 runs also found that Pi's default `max_tokens=16384` can truncate long thinking turns; override the limit at the model proxy or server where supported. Solo and standalone thinking variants allow 30 minutes per turn; thinking-off team variants retain six minutes. For a shared thinking server, set `TURN_TIMEOUT=30m` in the URL team spec. When invoking `localrun` directly under heavy concurrency, provide a generous verifier drain grace, for example `--grace 600` (the option is in seconds; `--grace 300` means 300 seconds). The current default is 330 seconds, so do not lower it when a larger margin is needed.
+Pi's default `max_tokens=16384` can truncate long thinking turns; override the limit at the model proxy or server where supported. Solo and thinking variants allow `30m` per turn; thinking-off teams default to `6m`. For a shared thinking server, set `REASONING_EFFORT=xhigh` (Qwen3.8 accepts `xhigh`, `medium`, or `low`, and rejects `high`), `TURN_TIMEOUT=30m`, and optionally raise `AGENT_OUTPUT_TOKENS` (default `32768` in `spec.yaml`, `65536` in `hf-jobs-thinking.yaml`; counts reasoning tokens).
 
-## Launch
+## Launch (local)
 
-The [Qwen3.8 chat template](https://huggingface.co/Qwen/Qwen3.8-27B/blob/37561816e66b5b9153b1b64c10968c18c1e6f4a0/chat_template.jinja#L47-L50) accepts `xhigh`, `medium`, or `low` for thinking; it rejects `high`. The thinking examples use `xhigh`.
-
-Choose a task and a unique run name. The standalone team variants also require a unique public board name; the URL team spec uses an in-worker board. Set an absolute results directory accessible to local workers; this preserves the verifier outputs used by the scorer. For Slurm, Legion writes `<run dir>/results` on the shared disk instead. See [environment choices](../README.md#where-agents-run) and [Slurm](../../docs/slurm.md). These commands launch paid resources; run only after budget approval.
+`spec.yaml` and `solo.yaml` default to `compute: local` with Podman Trials, writing each finished run bundle under `./.legion/<swarm>-<time>/` (including worker incarnation records read by `legion.results`). Start a shared vLLM server via `legion serve` or point `SERVER_URL` at any local/Slurm vLLM endpoint (see [open models](../../docs/open-models.md)):
 
 ```sh
 export TASK_ID=pb-basic-001
-export RUN_NAME=imo-proofbench-example
+export RUN_NAME=imo-proofbench-team-001
+# Optional: start a shared HF Jobs server (BOARD_SPACE is required to load the server spec):
 export BOARD_SPACE="$RUN_NAME"
-export RESULTS_DIR="$PWD/runs/$RUN_NAME/results"
-# One standalone run, no thinking:
-uv run legion launch experiments/imo-proofbench/hf-jobs-nothink.yaml
-# Or, with thinking and reasoning_effort=xhigh (use a fresh RUN_NAME/BOARD_SPACE/RESULTS_DIR):
-uv run legion launch experiments/imo-proofbench/hf-jobs-thinking.yaml
-uv run legion status "$RUN_NAME"
-```
-
-The `hf_jobs` specs start and stop their own model server. The standalone thinking spec declares a 90-minute run timeout; compilation gives the server a 135-minute timeout including startup and margin, though Legion cancels it when the run ends. Budget for the longer possible lifetime; `legion serve --timeout` sets a separate shared-server lifetime. To share one server across multiple tasks, start one of those server specs with `legion serve`; use the printed `/v1` URL with `spec.yaml` for each independent run. For thinking, set `REASONING_EFFORT=xhigh` and `TURN_TIMEOUT=30m`; for the no-thinking server use `REASONING_EFFORT=off` and the default `TURN_TIMEOUT=6m`. Select the corresponding server configuration, and give each run a fresh `RUN_NAME`, `RESULTS_DIR`, and `TASK_ID`. The URL team spec uses a local board, and the solo spec uses none; neither requires `BOARD_SPACE`. The server spec still requires it to load, although `legion serve` does not deploy the board.
-
-```sh
-# BOARD_SPACE and TASK_ID must be set. Choose one server mode:
 export SERVER_RUN_NAME="$RUN_NAME"
 uv run legion serve experiments/imo-proofbench/hf-jobs-nothink.yaml --timeout 4h
-# Or use the thinking server instead:
-uv run legion serve experiments/imo-proofbench/hf-jobs-thinking.yaml --timeout 4h
+# Or for thinking:
+# uv run legion serve experiments/imo-proofbench/hf-jobs-thinking.yaml --timeout 4h
 export SERVER_URL='https://<job-id>--8000.hf.jobs/v1'
-# For thinking, set both; for no-thinking use off and unset TURN_TIMEOUT (6m).
-export REASONING_EFFORT=xhigh
-export TURN_TIMEOUT=30m
+
+# Launch a 4-agent local team run (for thinking, also export REASONING_EFFORT=xhigh TURN_TIMEOUT=30m AGENT_OUTPUT_TOKENS=65536):
+export REASONING_EFFORT=off
 uv run legion launch experiments/imo-proofbench/spec.yaml
-# After all runs finish, stop the server using the same spec you started:
-RUN_NAME="$SERVER_RUN_NAME" uv run legion serve experiments/imo-proofbench/hf-jobs-thinking.yaml --stop
+uv run legion status "$RUN_NAME"
+
+# Stop the shared server when all tasks finish:
+RUN_NAME="$SERVER_RUN_NAME" uv run legion serve experiments/imo-proofbench/hf-jobs-nothink.yaml --stop
 ```
 
-`spec.yaml` and `solo.yaml` also accept a local or Slurm vLLM endpoint via `SERVER_URL`, `MODEL` and `ENV_BACKEND` (default `podman`); see [open models](../../docs/open-models.md). The team URL spec runs one local board on its worker and applies the AoPS message rules. The built-in `message_board.*` tools take text as tool arguments, including quotes and backslashes; no external tools directory is required.
+## Slurm
+
+`spec.yaml` and `solo.yaml` default to `compute: local`. To run on Slurm ([docs/slurm.md](../../docs/slurm.md)), supply `compute: {kind: slurm, partition: ${SLURM_PARTITION}}` and `bucket_id: ${BUCKET_ID}` (either in a run copy or via `overrides:` in a `legion sweep` YAML, following [`experiments/aops-math/sweep.yaml`](../aops-math/sweep.yaml)). Put spec variables (`TASK_ID`, `SERVER_URL`, `MODEL`, `REASONING_EFFORT`, `TURN_TIMEOUT`, `AGENT_OUTPUT_TOKENS`) in each run's `run.env` rather than only in the shell: `legion.results` re-resolves `experiment/spec.yaml` from `cluster.env` and `run.env` only, and `legion init` leaves shell-exported variables commented out. On Slurm, drain finished runs with `legion stop "$RUN_NAME" --release`. Because `legion sweep` requires a `loop:`, use `spec.yaml` with `aops-math/sweep.yaml`'s `n1` overrides for looped N=1 sweep cells rather than `solo.yaml`.
 
 ## Solo versus team evaluation
 
-Solo specs have no loop: they wait for one explicit kickoff prompt and are not automatically re-prompted. Wait for that turn to finish, then drain the worker so Harbor runs the verifier. A local no-loop run does not stop itself; ending it also stops a standalone model Job. Team specs start a loop, wake on board messages and send a final submission reminder at the end. Their per-agent output-token cap is 32,768, including reasoning tokens.
+`solo.yaml` is a single-kickoff, loop-less baseline: it waits for one explicit prompt, has `turn_timeout: 30m`, has no `32,768` loop output-token cap or final reminder prompt, and does not self-terminate. Team runs (`spec.yaml`) use a loop with a local board, wakes, `quiet: 90s`, `until: 30m` (`until_from: first_turn`), `agent_output_tokens`, and a final reminder.
 
-The thinking-off comparison uses the same task and model for four independently launched solo runs (`solo.yaml`, N=1, no board) and a separate team run (`spec.yaml`, N=4). Use a shared no-thinking server from `hf-jobs-nothink.yaml` via `legion serve`, or a compatible Slurm/local vLLM server with thinking disabled. The standalone `hf-jobs-solo-nothink.yaml` starts a separate model Job for one solo run; it is more expensive when repeated. Never reuse a results directory: each independent run must have its own `RUN_NAME` and `RESULTS_DIR`. `BOARD_SPACE` is not needed for the URL team or solo specs; it is required for the standalone HF Jobs team specs. The commands below are examples that incur charges; wait for budget approval.
+For a local 4× solo vs. 4-agent team comparison on one task (each run writes its own bundle under `./.legion/`):
 
 ```sh
-# Start the shared no-thinking server as shown above and set SERVER_URL to its /v1 URL.
+export TASK_ID=pb-basic-001
 export REASONING_EFFORT=off
-unset TURN_TIMEOUT  # restore the team URL spec's 6m no-thinking default
-# Run this block four separate times, substituting i=1, 2, 3, 4.
+unset TURN_TIMEOUT AGENT_OUTPUT_TOKENS
+# Run four independent solos (i=1, 2, 3, 4):
 i=1
 export RUN_NAME="imo-proofbench-solo-$i"
-export RESULTS_DIR="$PWD/runs/$RUN_NAME/results"
 uv run legion launch experiments/imo-proofbench/solo.yaml
-# Wait until agent-001 appears in status, then send exactly one kickoff.
 uv run legion status "$RUN_NAME"
 uv run legion prompt --swarm "$RUN_NAME" --type agent "Solve the task and write your final submission to /app/proof.md."
-# Wait until the turn has finished and the agent is idle; do not send another prompt.
-uv run legion status "$RUN_NAME"
-# For local compute, drain the worker and run the verifier before the next run:
+# Wait until the turn finishes and agent-001 is idle, then drain and verify:
 uv run legion stop "$RUN_NAME" --delete --yes
-# On Slurm, use --release to drain and preserve the run as described in docs/slurm.md.
-# Then launch an independent team run on the same task:
+
+# Launch one 4-agent team on the same task:
 export RUN_NAME="imo-proofbench-team"
-export RESULTS_DIR="$PWD/runs/$RUN_NAME/results"
 uv run legion launch experiments/imo-proofbench/spec.yaml
 ```
 
-Pass the four solo result directories and team result directory together to `score.py`, for example using `runs/imo-proofbench-solo-{1,2,3,4}/results runs/imo-proofbench-team/results` in a shell. Every result root is treated as an independent run. For binary answers, `pass@1` is the mean of solo rewards and `pass@k` is the unbiased estimator `1 - C(n-c,k)/C(n,k)`; both `pass@k` and independent majority require at least `k` solos. Independent majority uses the first `k` solos sorted by result-root path and swarm (the chosen roots are included in output); ties score zero. Team `pass@k` is the oracle maximum of the k teammates' rewards and team `maj@k` is their answer vote. `--k` defaults to 4 and must be at least 2. The comparison includes per-task and macro averages; SmallMath also reports levels 1–6. For ProofBench, `pass@1` is mean percent of 7, `pass@k` uses the threshold ≥6/7. The expected maximum score over all k-sample subsets is reported as a percentage of 7; the maximum observed grade is a separate diagnostic. Both pass@k and expected max@k are null when fewer than k solo runs are available. Its team comparison reports mean, max and identical-proof consensus percent of 7. JSONL contains `comparison` and `comparison_summary` records.
-
-Output-token means use the saved Harbor trial's `result.json` field `agent_result.n_output_tokens`; counts indicate how many trials supplied usage. Team totals require all teammates' counts. A missing value is excluded and an empty mean is null; counts cover the selected latest trial, not earlier attempts.
-
 ## Scoring
 
-Pass one or more Legion run directories (Slurm `RUN_DIR`s, local `.legion/<swarm>-<time>/` bundles, or folders containing them) — loaded through [`legion.results`](../../docs/results.md) — or raw exported result roots containing `<swarm>/<agent>/trials/<trial>/result.json` and `verifier/`. Legion runs whose `legion.results` outcome is not `completed` (such as `preempted`, `worker_replaced`, `worker_lost`, `timeout`, `harness_error` or `unknown`) are excluded from grading and benchmark aggregates and emitted as `{"type": "excluded", ...}` JSONL records with their `outcome` and `reasons`; completed runs also surface `run_id`, `attempt`, `outcome` and exported `board_posts` counts on their team records. The trial with the latest completion timestamp per agent is used (attempt number breaks timestamp ties); multiple trials with a missing completion timestamp are rejected as ambiguous; each root/swarm/task is a separate team. A missing verifier directory or required grading metadata is an error. The examples above write to `$RESULTS_DIR`.
+Pass the launch directory holding `.legion/`, individual `.legion/<swarm>-<time>/` bundles, Slurm `RUN_DIR`s, or a `legion sweep --root` directory to `score.py`. Legion runs are discovered recursively and loaded through [`legion.results`](../../docs/results.md): runs whose outcome is not `completed` (`preempted`, `worker_replaced`, `worker_lost`, `timeout`, `harness_error`, `unknown`) are excluded from grading and aggregates and emitted as `{"type": "excluded", ...}` JSONL records with their `outcome` and `reasons`, while completed teams also report `run_id`, `attempt`, `outcome`, and exported `board_posts`. Raw exported trial trees (`<swarm>/<agent>/trials/<trial>/result.json`) without `_workers/` incarnation records are also accepted; raw trees containing `_workers/` are refused so worker failures are never silently bypassed.
 
 ```sh
-uv run python experiments/imo-proofbench/score.py "$RESULTS_DIR" \
+uv run python experiments/imo-proofbench/score.py .legion/imo-proofbench-solo-* .legion/imo-proofbench-team-* \
   --selected-agent agent-001 --output grades.jsonl
 # To compare with Gemini, set GEMINI_API_KEY or GOOGLE_API_KEY and use:
-uv run python experiments/imo-proofbench/score.py "$RESULTS_DIR" \
+uv run python experiments/imo-proofbench/score.py .legion/imo-proofbench-solo-* .legion/imo-proofbench-team-* \
   --provider gemini --judge-model gemini-3.1-pro-preview --output grades-gemini.jsonl
 ```
 
-The judge uses the verbatim [QED-Nano ProofBench prompt](https://github.com/CMU-AIRe/QED-Nano/blob/02a4699ed380f8e980a8d44c755b8bfd4e310718/eval/configs/prompts/proofbench.txt) and removes self-evaluation sections before grading. It accepts only the four rubric scores 0, 1, 6 and 7 in the first `<points>N out of 7</points>` tag; malformed outputs abort. This follows the prompt's first-tag instruction: QED-Nano's current `extract_html` implementation selects the last tag if several are present.
+JSONL output emits `proof`, `team`, `excluded`, `comparison`, and `comparison_summary` records. Headline solo-vs-team metrics live in `comparison_summary.paired` (tasks with both at least `k` solos and at least one `N=k` team; `--k` defaults to 4 and must be `>= 2`), alongside macro averages over all present tasks and `skipped_team_sizes`. For solos, `pass@1` is mean percent of 7, `pass@k` uses threshold `>= 6/7`, and `expected_max_at_k_percent_of_7` averages over all `k`-sample subsets (null below `k`); teams report mean, max, and identical-proof consensus percent of 7 plus optional preselected agent (`--selected-agent`). Output-token means use `agent_result.n_output_tokens`.
 
-OpenAI-compatible endpoints, including OpenAI, work via `--judge-base-url` and `--judge-api-key-env`; Gemini uses its native API and defaults to `GEMINI_API_KEY`, falling back to `GOOGLE_API_KEY` (for example, `--judge-model gemini-3.1-pro-preview`). The HF Router can use `HF_INFERENCE_TOKEN` or `HF_TOKEN` via `--judge-api-key-env`. Each proof record has its grade and percent of 7; each team record reports mean, max, identical-proof consensus and an optional preselected agent, in points and percent. Consensus averages judge scores of the unique plurality of exactly identical proof texts; ties have no consensus. Select an agent independently of the judge to avoid an oracle. The selection applies to multi-agent runs; solo runs have no selected agent. A missing or structurally invalid submission gets zero; an API or malformed judge response aborts. LLM grades are estimates and may vary by model and run.
+The judge uses the verbatim [QED-Nano ProofBench prompt](https://github.com/CMU-AIRe/QED-Nano/blob/02a4699ed380f8e980a8d44c755b8bfd4e310718/eval/configs/prompts/proofbench.txt), removes self-evaluation sections before grading, accepts only `{0, 1, 6, 7}` in the first `<points>N out of 7</points>` tag, caches verdicts incrementally on disk (`--judge-cache`, disable with `--no-judge-cache`) under `sha256(provider, model, base_url, prompt)`, and honours `Retry-After` on rate limits. A missing or structurally invalid submission scores 0 without calling the judge. LLM grades are estimates and may vary by model and run.

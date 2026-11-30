@@ -16,10 +16,11 @@ from math_eval_common import (
     output_tokens,
     read_text,
     run_metadata,
+    spec_revision,
     summary,
 )
 
-REVISION = "57dbf3f7e83aa8c5c980387a2216d7bb87e4e7cc"
+REVISION = spec_revision(Path(__file__).with_name("spec.yaml"))
 # The pinned verifier's MAX_LEN and MAX_INT_DIGITS are both 1000. This is a
 # conservative subset of its grammar: an optional sign followed by ASCII digits.
 MAX_INTEGER_LEN = 1000
@@ -38,13 +39,15 @@ def score(roots, manifest, k=4):
     if manifest is None:
         manifest = hf_hub_download("HuggingFaceSwarms/SmallMath", "tasks/manifest.json",
                                    repo_type="dataset", revision=REVISION)
-    metadata = json.loads(Path(manifest).read_text())
+    metadata = json.loads(Path(manifest).read_text(encoding="utf-8"))
     levels = {item["task"]: int(item["level"]) for item in metadata["tasks"]}
     teams = []
     runs, excluded = load_results(roots)
     for team in runs:
         if team["task_id"] not in levels or levels[team["task_id"]] not in range(1, 7):
-            raise ValueError(f"Missing valid difficulty for {team['task']}")
+            raise ValueError(
+                f"Missing valid difficulty for {team['task']} (run={team['run']})"
+            )
         rows = []
         for agent in team["agents"]:
             answer = canonical(read_text(agent["verifier"] / "answer.txt"))
@@ -53,17 +56,22 @@ def score(roots, manifest, k=4):
                          "output_tokens": output_tokens(agent)})
         winner = majority([row["answer"] for row in rows])
         votes = [row["correct"] for row in rows if row["answer"] == winner] if winner else []
-        if len(set(votes)) > 1:
-            raise ValueError("Identical answers received inconsistent grades")
+        conflict = len(set(votes)) > 1
+        maj_at_n = None if conflict else (votes[0] if votes else 0)
         teams.append({"run": team["run"], "swarm": team["swarm"], **run_metadata(team),
-                      "task": team["task"], "task_id": team["task_id"], "level": levels[team["task_id"]],
-                      "n": len(rows), "agents": rows,
-                      "majority_answer": winner, "maj_at_n": votes[0] if votes else 0})
+                      "task": team["task"], "task_id": team["task_id"],
+                      "level": levels[team["task_id"]], "n": len(rows), "agents": rows,
+                      "majority_answer": winner, "maj_at_n": maj_at_n,
+                      "grade_conflict": conflict})
+
     def metrics(group):
-        return {"solo": summary(a["correct"] for t in group for a in t["agents"]),
-                "maj_at_n": summary(t["maj_at_n"] for t in group),
-                "by_n": {str(n): summary(t["maj_at_n"] for t in group if t["n"] == n)
+        maj_vals = [t["maj_at_n"] for t in group if t["maj_at_n"] is not None]
+        return {"individual": summary(a["correct"] for t in group for a in t["agents"]),
+                "maj_at_n": summary(maj_vals),
+                "by_n": {str(n): summary(t["maj_at_n"] for t in group
+                                         if t["n"] == n and t["maj_at_n"] is not None)
                          for n in sorted({t["n"] for t in group})}}
+
     return {"comparison": compare_binary(teams, k), "overall": metrics(teams),
             "levels": {str(n): metrics([t for t in teams if t["level"] == n]) for n in range(1, 7)},
             "teams": teams, "excluded_runs": excluded}

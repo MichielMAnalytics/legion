@@ -9,7 +9,9 @@ from math_eval_common import (
     DEFAULT_GEMINI_JUDGE_MODEL,
     DEFAULT_JUDGE_BASE_URL,
     DEFAULT_JUDGE_MODEL,
+    JudgeCache,
     compare_proof,
+    default_judge_cache_path,
     judge_text,
     load_results,
     majority,
@@ -22,34 +24,47 @@ from math_eval_common import (
 )
 
 
-def grade(proof, ref, args):
+def grade(proof, ref, args, cache=None, *, context=""):
     if ref.get("max_score") != 7:
-        raise ValueError("Expected ProofBench reference with max_score=7")
+        raise ValueError(f"Expected ProofBench reference with max_score=7{f' ({context})' if context else ''}")
     for field in ("problem", "solution", "grading_guidelines"):
         if not isinstance(ref.get(field), str):
-            raise TypeError(f"Missing reference {field}")
-    template = (Path(__file__).resolve().parents[1] / "qed-nano-prompts/proofbench.txt").read_text()
+            raise TypeError(f"Missing reference {field}{f' ({context})' if context else ''}")
+    template = (Path(__file__).resolve().parents[1] / "qed-nano-prompts/proofbench.txt").read_text(encoding="utf-8")
     prompt = template.format(problem_statement=ref["problem"], solution=ref["solution"],
                              guidelines=ref["grading_guidelines"],
                              student_answer=remove_self_evaluation(proof))
-    response = judge_text(prompt, args.judge_model, args.judge_base_url, args.judge_api_key_env,
-                          gemini=args.provider == "gemini")
-    return parse_proof_points(response), response
-
+    provider = getattr(args, "provider", "openai")
+    cache_key = JudgeCache.key(provider, args.judge_model, args.judge_base_url, prompt)
+    if cache is not None and (hit := cache.get(cache_key)) is not None:
+        return int(hit["score"]), str(hit["reason"])
+    try:
+        response = judge_text(prompt, args.judge_model, args.judge_base_url, args.judge_api_key_env,
+                              gemini=provider == "gemini")
+        points = parse_proof_points(response)
+    except ValueError as exc:
+        if context:
+            raise ValueError(f"{exc} ({context})") from exc
+        raise
+    if cache is not None:
+        cache.put(cache_key, {"score": points, "reason": response})
+    return points, response
 
 
 def score(roots, args):
     records = []
     runs, excluded = load_results(roots)
+    cache = JudgeCache(getattr(args, "judge_cache", None))
     for team in runs:
         rows = []
         for agent in team["agents"]:
             verifier = agent["verifier"]
-            ref = json.loads((verifier / "reference.json").read_text())
-            status = json.loads((verifier / "grade.json").read_text()).get("status")
+            ref = json.loads((verifier / "reference.json").read_text(encoding="utf-8"))
+            status = json.loads((verifier / "grade.json").read_text(encoding="utf-8")).get("status")
             proof = read_text(verifier / "proof.md")
             if status == "submitted_for_judge" and proof:
-                value, reason = grade(proof, ref, args)
+                context = f"task={team['task']}, run={team['run']}, agent={agent['agent']}"
+                value, reason = grade(proof, ref, args, cache=cache, context=context)
             else:
                 value, reason = 0, "No structurally valid proof submitted"
             rows.append({"type": "proof", "run": team["run"], "swarm": team["swarm"],
@@ -58,7 +73,9 @@ def score(roots, args):
                          "output_tokens": output_tokens(agent)})
         selected = [r for r in rows if len(rows) > 1 and r["agent"] == args.selected_agent]
         if len(rows) > 1 and args.selected_agent and not selected:
-            raise ValueError(f"Selected agent {args.selected_agent} absent from {team['task']}")
+            raise ValueError(
+                f"Selected agent {args.selected_agent} absent from {team['task']} (run={team['run']})"
+            )
         consensus = majority([r["proof"] for r in rows])
         # A consensus is an identical proof, not a vote over numerical grades.
         consensus_scores = [r["score"] for r in rows if consensus and r["proof"] == consensus]
@@ -92,6 +109,8 @@ def main():
     parser.add_argument("--judge-api-key-env", help="Defaults to HF_INFERENCE_TOKEN or GEMINI_API_KEY")
     parser.add_argument("--selected-agent", help="Agent whose proof was selected before grading")
     parser.add_argument("--output", help="Write JSONL to this file instead of stdout")
+    parser.add_argument("--judge-cache", help="JSONL cache file for judge verdicts (default: ~/.cache/legion-math-evals/judge-cache.jsonl)")
+    parser.add_argument("--no-judge-cache", action="store_true", help="Disable on-disk judge verdict caching")
     args = parser.parse_args()
     if args.k < 2:
         parser.error("--k must be >= 2")
@@ -101,11 +120,12 @@ def main():
         args.judge_base_url = DEFAULT_JUDGE_BASE_URL
     if not args.judge_api_key_env:
         args.judge_api_key_env = "GEMINI_API_KEY" if args.provider == "gemini" else "HF_INFERENCE_TOKEN"
+    args.judge_cache = None if args.no_judge_cache else (args.judge_cache or str(default_judge_cache_path()))
     records = score(args.runs, args)
     records.extend(compare_proof(records, args.k))
     lines = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in records)
     if args.output:
-        Path(args.output).write_text(lines)
+        Path(args.output).write_text(lines, encoding="utf-8")
     else:
         print(lines, end="")
 
