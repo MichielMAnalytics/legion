@@ -533,9 +533,10 @@ class HarborAdapter:
             # Within E2B's cap (compile_spec checks it)
             agent_life = (math.ceil(tc.agent.override_timeout_sec) + E2B_SETUP_S
                           + math.ceil(in_agent_env))
-            tc.environment.kwargs["sandbox_timeout_secs"] = min(
-                SANDBOX_MAX_S, max(agent_life, math.ceil(verify)))
-        # legion's subclasses: no secret in an argv (docker, podman); hf-sandbox's namespace
+            tc.environment.kwargs.update(  # fixed: Harbor 0.27 renews it unless the interval is 0
+                sandbox_timeout_sec=min(SANDBOX_MAX_S, max(agent_life, math.ceil(verify))),
+                renew_interval_sec=0)
+        # legion's subclasses: no secret in an argv (docker, podman); hf-sandbox's name, token
         tc.environment.import_path = ENVIRONMENTS[config.environment.backend]
         gateway = self.resources.providers.get("gateway") if self.resources is not None else None
         if self.resources is not None:

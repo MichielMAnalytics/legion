@@ -9,7 +9,7 @@ from harbor.trial.hooks import TrialEvent
 
 from ..results import read_agent_text
 
-# Harbor 0.25 writes models.json after AGENT_START and does not expose Pi's
+# Harbor 0.27 writes models.json after AGENT_START and does not expose Pi's
 # supportsDeveloperRole setting. Use Pi's native extension hook instead.
 PI_CONFIG_DIR = "/tmp/harbor-pi-agent"
 OUTPUT_BUDGET_EXTENSION_PATH = f"{PI_CONFIG_DIR}/extensions/legion-output-budget.js"

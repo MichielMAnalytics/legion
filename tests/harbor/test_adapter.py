@@ -162,9 +162,11 @@ class FakeEnv:
         f.pi.append(command)
         f.pi_env.append(env)
         n = len(f.pi)
+        # Harbor's Pi and Claude Code pass the instruction in <AGENT>_INSTRUCTION_<hex>
+        prefix = "CLAUDE_CODE_INSTRUCTION_" if harness == "claude-code" else "PI_INSTRUCTION_"
         words = shlex.split(command)
-        if harness == "claude-code":
-            prompt = next(v for k, v in env.items() if k.startswith("CLAUDE_CODE_INSTRUCTION_"))
+        if harness in ("claude-code", None):
+            prompt = next(v for k, v in env.items() if k.startswith(prefix))
         elif harness == "antigravity":
             prompt = next(w for w in words if w.startswith("--prompt=")).removeprefix("--prompt=")
         else:
@@ -440,10 +442,10 @@ async def test_one_trial_across_bursts(fakes, tmp_path):
     await a.send("Second.")
     assert (await read(events, "turn_ended"))[-1].status == "completed"
     assert len(fakes.trials) == 1
-    first, second = fakes.pi
-    assert "--continue" not in first and "TASK" in first and "First prompt." in first
-    assert "You are agent-0000, working on your own isolated copy of this task." in first
-    assert "--continue" in second and "TASK" not in second and "Second." in second
+    (first, second), (told, then) = fakes.pi, fakes.prompts
+    assert "--continue" not in first and "TASK" in told and "First prompt." in told
+    assert "You are agent-0000, working on your own isolated copy of this task." in told
+    assert "--continue" in second and "TASK" not in then and "Second." in then
     (session,) = a.session_files(sid)
     assert session == a.home / "sessions" / "s.jsonl" and a.session_dir == a.root  # purge()
     assert len(session.read_text().splitlines()) == 2
@@ -777,7 +779,7 @@ async def test_prompts_during_a_turn_join_the_next_turn(fakes, tmp_path):
     fakes.release(1)
     evs = await read(events, "turn_ended", 2)
     assert [e.status for e in evs if e.kind == "turn_ended"] == ["completed", "completed"]
-    assert len(fakes.pi) == 2 and shlex.quote("b\n\nc") in fakes.pi[1]
+    assert len(fakes.pi) == 2 and fakes.prompts[1] == "b\n\nc"
 
 
 async def test_stop_when_idle_keeps_the_trial_and_close_runs_the_verifier(fakes, tmp_path):
@@ -827,7 +829,7 @@ async def test_a_new_trial_gets_the_saved_sessions(fakes, tmp_path):
     assert sid == "s-1" and fakes.uploads == [(a.home / "sessions", SESSIONS)]
     await a.send("go on")
     await read(events, "turn_ended")
-    assert "--continue" in fakes.pi[0] and "TASK" not in fakes.pi[0]
+    assert "--continue" in fakes.pi[0] and "TASK" not in fakes.prompts[0]
     assert len((a.home / "sessions" / "s.jsonl").read_text().splitlines()) == 2
 
 
@@ -879,7 +881,7 @@ async def test_a_failed_first_turn_sends_the_task_again_only_without_tokens(
     assert ended.data == ({} if failure == "exit" else {"reason": "model_transport"})
     await a.send("b")
     await read(events, "turn_ended")
-    assert ("TASK" in fakes.pi[1]) is again and ("--continue" in fakes.pi[1]) is not again
+    assert ("TASK" in fakes.prompts[1]) is again and ("--continue" in fakes.pi[1]) is not again
 
 
 async def test_three_failed_turns_end_the_trial(fakes, tmp_path):
@@ -912,7 +914,7 @@ async def test_trial_hours_roll_over_to_a_new_trial(fakes, tmp_path, clock):
         "agent-0000-t1", "agent-0000-t2", "agent-0000-t3",
     ]
     assert all(t.verified for t in fakes.trials[:2])
-    assert "TASK" in fakes.pi[0] and "--continue" in fakes.pi[1]
+    assert "TASK" in fakes.prompts[0] and "--continue" in fakes.pi[1]
     assert fakes.uploads == [(a.home / "sessions", SESSIONS)]  # t3 got t2's session
 
 
@@ -1110,7 +1112,7 @@ async def test_an_expired_trial_leaves_queued_prompts_to_the_next(fakes, tmp_pat
     fakes.release(1)
     evs = await read(events, "turn_ended", 2)
     assert [e.data for e in evs if e.kind == "turn_started"] == [{"trial": "agent-0000-t2"}]
-    assert "queued-during-the-turn" in fakes.pi[1] and fakes.trials[0].verified
+    assert "queued-during-the-turn" in fakes.prompts[1] and fakes.trials[0].verified
 
 
 async def test_a_failed_continue_restarts_the_session(fakes, tmp_path):
@@ -1129,7 +1131,7 @@ async def test_a_failed_continue_restarts_the_session(fakes, tmp_path):
     assert sid != "s-1"
     await a.send("again")
     assert (await read(events, "turn_ended"))[-1].status == "completed"
-    assert len(fakes.trials) == 2 and len(fakes.uploads) == 1 and "TASK" in fakes.pi[1]
+    assert len(fakes.trials) == 2 and len(fakes.uploads) == 1 and "TASK" in fakes.prompts[1]
 
 
 async def test_a_model_error_on_the_first_resumed_turn_keeps_the_session(fakes, tmp_path):
@@ -1247,8 +1249,9 @@ async def test_a_sandbox_trial_gets_no_network(fakes, tmp_path, backend):
     assert fakes.net == [] and env.extra_docker_compose == []
     if backend == "e2b":  # Harbor's own E2B environment, living as long as the Trial
         assert env.import_path == "legion.harbor.envs:E2B"  # and its setup and verifier
-        assert env.kwargs["sandbox_timeout_secs"] == math.ceil(
+        assert env.kwargs["sandbox_timeout_sec"] == math.ceil(
             fakes.trials[0].config.agent.override_timeout_sec) + 600 + VERIFY_WAIT
+        assert env.kwargs["renew_interval_sec"] == 0
 
 
 @pytest.mark.parametrize("backend", ["hf-sandbox", "e2b"])
@@ -1267,12 +1270,12 @@ async def test_a_sandbox_outlives_the_tasks_grading(fakes, tmp_path, backend):
     if backend == "hf-sandbox":  # longer than the turn_timeout (30m)
         assert kwargs["job_timeout"] == 2400 + 60
     else:
-        assert kwargs["sandbox_timeout_secs"] == 3600 + 1800 + 600 + 2400
+        assert kwargs["sandbox_timeout_sec"] == 3600 + 1800 + 600 + 2400
         ts.harbor.task["agent_env_wait"] = 86400.0  # past the check (a spec from elsewhere)
         a = make_adapter(tmp_path / "work2" / "agent-0000", "agent-0000", ts)
         await start(a)
         await a.close()
-        assert fakes.trials[1].config.environment.kwargs["sandbox_timeout_secs"] == 86400
+        assert fakes.trials[1].config.environment.kwargs["sandbox_timeout_sec"] == 86400
 
 
 async def test_a_sandbox_is_sized_from_the_agents_own_task_toml(fakes, tmp_path, monkeypatch):
@@ -1299,7 +1302,7 @@ async def test_a_sandbox_is_sized_from_the_agents_own_task_toml(fakes, tmp_path,
     config = fakes.trials[0].config
     agent_life = math.ceil(config.agent.override_timeout_sec) + 600 + 60  # setup, margin
     assert agent_life < 3000 + 600 + 60  # the separate verifier's wait is the longer
-    assert config.environment.kwargs["sandbox_timeout_secs"] == 3000 + 600 + 60
+    assert config.environment.kwargs["sandbox_timeout_sec"] == 3000 + 600 + 60
 
 
 async def test_close_now_cancels_unverified_and_keeps_the_sessions(fakes, tmp_path):
@@ -1522,8 +1525,9 @@ async def test_a_restart_prompt_names_no_worker_path(fakes, tmp_path):
     await rt.prompt("one")
     await until(lambda: rt.state.turns == 1)
     assert "session_restarted" in event_types(rt) and rt.state.session_id != "gone"
-    assert "transcript is not available here" in fakes.pi[0]
-    assert str(rt.log.path) not in fakes.pi[0]  # the Trial cannot read the worker's files
+    assert "transcript is not available here" in fakes.prompts[0]
+    # the Trial cannot read the worker's files
+    assert str(rt.log.path) not in fakes.pi[0] + fakes.prompts[0]
 
 
 async def test_no_trial_starts_after_the_exit_path_closed_the_agent(fakes, tmp_path):

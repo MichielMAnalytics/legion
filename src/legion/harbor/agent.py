@@ -780,7 +780,7 @@ class LegionAntigravity(TurnServer, AntigravityCli):
     SESSION_GLOB = "conversations/*"  # <uuid>.db, with its -wal/-shm while agy has it open
     OUTPUT = AntigravityCli._STREAM_LOG_FILENAME
     PROCESS = "agy --dangerously-skip-permissions"
-    # how Harbor 0.25.0's run() starts the turn: tests/harbor/test_adapter.py checks it, so a
+    # how Harbor 0.27.0's run() starts the turn: tests/harbor/test_adapter.py checks it, so a
     # Harbor upgrade that changes it fails there instead of every later turn starting afresh
     AGY = "$HOME/.local/bin/agy --dangerously-skip-permissions"
     HOME = '"$HOME/.gemini/antigravity-cli/conversations"'

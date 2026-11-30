@@ -63,7 +63,7 @@ log = logging.getLogger(__name__)
 
 RESULTS_ENV = "LEGION_RESULTS_DIR"
 # what a Trial is graded on and its ATIF trajectory (Harbor writes agent/trajectory.json when the
-# agent phase ends); Harbor 0.25.0 moves a multi-step Trial's files under steps/<name>/
+# agent phase ends); Harbor 0.27.0 moves a multi-step Trial's files under steps/<name>/
 TRIAL_RESULTS = ("result.json", "config.json", "agent/trajectory.json", "verifier",
                  "steps/*/agent/trajectory.json", "steps/*/verifier")
 # what `harbor view` shows of a Trial, kept in the agent's synced harness home (the bucket)

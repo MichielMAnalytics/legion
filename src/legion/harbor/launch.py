@@ -72,7 +72,8 @@ def environment_config(config):
         return EnvironmentConfig(
             type=backend,
             import_path=ENVIRONMENTS[backend],
-            kwargs={"sandbox_timeout_secs": math.ceil(config.limits.run_timeout_seconds) + 60},
+            kwargs={"sandbox_timeout_sec": math.ceil(config.limits.run_timeout_seconds) + 60,
+                    "renew_interval_sec": 0},  # Harbor 0.27 renews it unless this is 0
             delete=True,
         )
     # Podman Compose force-removes shared images with `down --rmi local`.
@@ -284,9 +285,7 @@ async def _run_experiment(config: Config):
             if config.tools:
                 attach_tool_setup(trial, bundle)
             result = await trial.run()
-            record["status"] = (
-                "failed" if result.failure_cause is not None else "completed"
-            )
+            record["status"] = "failed" if result.recorded_exceptions() else "completed"
         except asyncio.CancelledError:
             record["status"] = "cancelled"
             raise

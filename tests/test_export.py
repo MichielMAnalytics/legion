@@ -1,4 +1,4 @@
-"""`legion export`: runs as a Harbor jobs folder that Harbor 0.25.0's viewer loads, with no secret
+"""`legion export`: runs as a Harbor jobs folder that Harbor 0.27.0's viewer loads, with no secret
 in any form, nothing read through a symlink, and unfinished attempts shown as such."""
 
 import json
@@ -354,7 +354,7 @@ def test_a_sweep_root_exports_every_attempt_and_harbor_view_loads_it(sweep, tmp_
                                             .read_text()).stats
     assert (stopped.n_running_trials, stopped.n_errored_trials) == (1, 0)  # not an error
     scan(out)
-    # Harbor 0.25.0's own viewer (`harbor view`) loads the folder
+    # Harbor 0.27.0's own viewer (`harbor view`) loads the folder
     client = TestClient(create_app(out, mode="jobs"))
     listed = client.get("/api/jobs?page_size=100").json()
     assert sorted(j["name"] for j in listed["items"]) == jobs
