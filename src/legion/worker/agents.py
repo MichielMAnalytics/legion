@@ -160,6 +160,7 @@ class AgentRuntime:
         self._turn_summary: str | None = None  # `done`'s summary this turn
         self._turn_text: str | None = None  # last assistant text this turn
         self._loop_inflight: LoopMeta | None = None  # a loop prompt taken, its turn not started
+        self._turn_final = False  # the running turn is a final-round prompt's
 
     # ------------------------------------------------------------------ paths and state
     def purge(self) -> None:
@@ -365,7 +366,7 @@ class AgentRuntime:
         except Exception as e:
             log.exception("%s: burst failed", self.name)
             self.emit("error", {"error": f"{type(e).__name__}: {e}", "dropped_prompts": len(self.buffer)})
-            self.buffer.clear()
+            self._defer_buffer("start_failed")
         finally:
             self.phase = "stopping"
             await self.adapter.stop()
@@ -437,7 +438,8 @@ class AgentRuntime:
                                          **extra,
                                          **{k2: v for k2, v in ev.data.items() if k2 != "tokens"}})
                 summary = self._turn_summary or self._turn_text
-                if self._turn_summary is None and ev.status not in (None, "completed"):
+                if self._turn_summary is None and (hit_max_turns(ev.data)
+                                                   or ev.status not in (None, "completed")):
                     summary = self._unfinished_summary(ev.data)  # not a stale or half-way text
                 if summary:
                     self.state.last_summary = summary
@@ -483,6 +485,7 @@ class AgentRuntime:
         self._turn_tokens = {}
         self._turn_tool_calls, self._turn_summary, self._turn_text = 0, None, None
         self._turn_call_names = []
+        self._turn_final = getattr(self._loop_inflight, "kind", None) == "final"
         self._loop_inflight = None
         self._turn_pids, self._pids = self._pids, []
         self.emit("turn_started", {**data, **self._pid_fields()})
@@ -494,6 +497,7 @@ class AgentRuntime:
 
     def _end_turn(self) -> None:
         self._turn_pids = []
+        self._turn_final = False
         self.state.turns += 1
         self.turn_id = None
         self.awaiting = False
@@ -536,6 +540,10 @@ class AgentRuntime:
         elif text:
             self._turn_text = text
 
+    def in_final(self) -> bool:
+        """A final-round prompt is taken or its turn runs: exempt from `agent_usd` (docs/loop.md)."""
+        return self._turn_final or getattr(self._loop_inflight, "kind", None) == "final"
+
     def spend_usd(self) -> float:
         from legion.controller.prices import cost_usd, type_price_table
 
@@ -575,7 +583,12 @@ class AgentRuntime:
     def start_loop(self, cmd: LoopStartCommand) -> None:
         """`loop_start`: send the loop prompt now if idle, then after every completed turn. A
         new run (a loop `start`) counts rounds from the command's; a repeat of the same
-        run keeps the higher count."""
+        run keeps the higher count. A `refresh` (new clock and deadline) only updates a loop of
+        its run that is still running: it never restarts one that ended, nor resets its errors."""
+        if cmd.refresh:
+            if self.loop is not None and self.loop.run == cmd.run:
+                self.loop = cmd
+            return
         self.loop = cmd
         if cmd.run is not None and cmd.run != self.state.loop_run:
             self.state.loop_run, self.state.loop_round = cmd.run, cmd.meta.round or 0
@@ -641,7 +654,9 @@ class AgentRuntime:
         if lp.deadline is not None and utcnow() >= lp.deadline:
             self._loop_end("deadline")
             return
-        await self.prompt(lp.text, loop=lp.meta.model_copy(update={"round": None, "why": why}))
+        # `loop.start_prompt`: the agent's first round of this run (again if that one was deferred)
+        text = lp.start_text if lp.start_text is not None and self.state.loop_round == 0 else lp.text
+        await self.prompt(text, loop=lp.meta.model_copy(update={"round": None, "why": why}))
 
     # ------------------------------------------------------------------ control
     @property

@@ -41,14 +41,15 @@ class AdapterEvent:
     raw: Any = None
 
 
+# `API Error: 429 ...`: Claude Code's words
 TRANSIENT = re.compile(
-    r"(?:^\s*|\bhttp\s+|\bstatus(?: code)?\s*[:=]?\s*)(?:429|502|503|504)\b"  # not "429 tokens"
+    r"(?:^\s*|\bhttp\s+|\bapi error:\s*|\bstatus(?: code)?\s*[:=]?\s*)(?:429|502|503|504)\b"
     r"|connection.?(?:error|reset|refused|closed|lost)|network.?error|fetch failed|socket"
     r"|other side closed|\bterminated\b|timeout|timed out|abort"
     r"|econnreset|econnrefused|ehostunreach|enetunreach|enotfound|eai_again|etimedout",
-    re.IGNORECASE)
+    re.IGNORECASE)  # the status alternatives need a prefix: not "429 tokens"
 # A 4xx other than 408/429 is the request's fault, whatever agent text its message quotes.
-CLIENT_ERROR = re.compile(r"\s*4(?!08|29)\d\d\b")
+CLIENT_ERROR = re.compile(r"\s*(?:api error:\s*)?4(?!08|29)\d\d\b", re.IGNORECASE)
 
 
 def transient_error(message: str) -> bool:

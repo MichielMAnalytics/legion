@@ -23,6 +23,10 @@ legion's additions (lines marked `legion:`; unused options keep the upstream beh
 - `kickoff`: posted once to the first channel at start (every worker posts it under one key).
 - `private: false` with a reused Space that is private: start fails (a private Space's gate
   would need the HF token in every agent's container).
+- Agents never get a Hub token: behind a private Space's gate, agents that mount a socket
+  (transport unix) go through the rule proxy, which adds it on the worker (and checks rules
+  only if set); agents that reach the board directly (transport http, sandboxes) are refused
+  at start.
 - A worker restarted on the same state dir (local compute shares it) renames the earlier
   `operator.token` to `operator.token.<ns>` instead of failing to create it.
 """
@@ -72,6 +76,7 @@ SPACE_OUTAGE_GRACE_SECONDS = 420
 # room for that.
 EXPORT_CLIENT = {"timeout": 5, "max_retries": 5}
 REVOKE_SECONDS = 15
+GATE_TRIES, GATE_WAIT = 5, 3  # legion: health probes of a Space still waking, s apart
 RESTART_SECONDS = 100
 RESTART_CODES = ("shutting_down", "starting")
 # legion: the constants below
@@ -188,6 +193,7 @@ class Resource:
         self.proxy_client = self.proxy_directory = None
         self.adding = asyncio.Lock()
         self.warning = None
+        self.gated = False  # legion: a private Space's gate (start): agents go through a proxy
         if self.options.rules is not None and self.options.transport == "http":
             self.warning = "board rules are not enforced: transport http has no rule proxy"
         if self.options.url:  # legion: a board that is already up
@@ -198,6 +204,10 @@ class Resource:
                     f"Set {self.options.token_env} to an operator token for message_board.url"
                 )
             self.secrets.append(self.operator_token)
+            if self._space_url():  # legion: read now, while the worker's secrets are exposed
+                self.hf_token = get_token()
+                if self.hf_token:
+                    self.secrets.append(self.hf_token)
         self.startup_timeout_seconds = self.options.startup_timeout_seconds or (
             900 if self.options.space_id else 120
         )
@@ -212,12 +222,33 @@ class Resource:
                 )
             self.secrets.append(self.hf_token)
 
-    def _ruled(self):  # legion:
-        return self.options.rules is not None and self.options.transport == "unix"
+    def _ruled(self):  # legion: agents go through a proxy here: for the rules or the gate
+        return self.options.transport == "unix" and (self.options.rules is not None or self.gated)
+
+    def _space_url(self):  # legion: a board at a Space's URL
+        return (httpx.URL(self.options.url or "").host or "").endswith(".hf.space")
+
+    def _gated(self):  # legion:
+        """The board is a private Space: its gate refuses a call without a Hub token. Asked once
+        the board answers; a Space still waking may answer 5xx a while, and then it fails closed."""
+        if self.space is not None:
+            return self.space.private
+        if not self._space_url():
+            return False
+        for _ in range(GATE_TRIES):
+            try:
+                with httpx.Client(base_url=self.url, timeout=15) as probe:
+                    status = probe.get("/v1/health").status_code
+                if status in (200, 401, 403, 404):
+                    return status != 200
+            except httpx.HTTPError:
+                pass
+            time.sleep(GATE_WAIT)
+        return True
 
     def _gate(self):
         """Client options for a private Space: its gate takes the launcher's HF token."""
-        if not (self.space and self.space.private):
+        if not (self.hf_token and (self._space_url() or (self.space and self.space.private))):
             return {}
         return {
             "headers": {"Authorization": f"Bearer {self.hf_token}"},
@@ -254,6 +285,13 @@ class Resource:
         identity = identity.get("principal", identity)
         if identity.get("role") != "admin":
             raise ValueError("Board resource requires an operator/admin token")
+        self.gated = await asyncio.to_thread(self._gated)  # legion: now that the board answers
+        if self.gated and self.options.transport != "unix":
+            raise RuntimeError(
+                f"Board {self.url} is a private Space, whose gate takes a Hub token, and "
+                "agents never get one: agents that cannot mount this worker's proxy socket "
+                "(sandboxes, transport http) need a public Space"
+            )
         await call(self.provision, self.agents)
         if self.options.kickoff:  # legion:
             await call(self._kickoff)
@@ -487,10 +525,7 @@ class Resource:
     def bind(self, name):
         credential = self.credentials[name]
         env = {"MSGBOARD_URL": self.url, "MSGBOARD_TOKEN": credential["token"]}
-        if self.space and self.space.private:
-            # Client.from_env sends it to the Space's gate, and the board token apart.
-            env["MSGBOARD_HF_TOKEN"] = self.hf_token
-        mounts = []
+        mounts = []  # legion: never a Hub token (a private Space's gate): start() refused those
         hosts = [urlsplit(self.url).hostname]
         source = self._proxy(name) if self._ruled() else self.socket_path  # legion: or a proxy
         if self._ruled():  # legion: the agent's token, the board's path and gate stay with its proxy
@@ -853,7 +888,7 @@ class Resource:
                 headers[gate.get("token_header", "Authorization")] = (
                     token if gate else f"Bearer {token}")
                 kind = None
-                if self.command == "POST":
+                if self.command == "POST" and rules is not None:  # a gate-only proxy checks none
                     kind = "post" if target.path.endswith("/messages") else (
                         "channel" if target.path.endswith("/v1/channels") else None)
                 with lock if kind else contextlib.nullcontext():

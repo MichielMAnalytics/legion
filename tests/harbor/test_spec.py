@@ -8,9 +8,10 @@ from pydantic import ValidationError
 import legion.harbor
 from legion.controller.jobs import HubJobsClient
 from legion.controller.reconcile import reconcile
-from legion.harbor.config import Config
+from legion.harbor.config import Config, reasoning_effort
 from legion.harbor.spec import Spec, compile_spec, substitute
 from legion.models import SwarmSpec, load_spec_yaml, loop_refusals
+from legion.ops import UNENFORCED, SpecError, check_spec, keep_pins, role_lines
 
 EXAMPLES = Path(__file__).parent / "examples"
 RESOURCES = Path(legion.harbor.__file__).parent / "builtin" / "resources"
@@ -105,6 +106,14 @@ def test_six_lane_spec_loads(tmp_path):
     assert Spec.model_validate(dumped) == spec
 
 
+def on(d, answers, safety):
+    """LANES with each role on its own backend."""
+    d.pop("environment")
+    for role, backend in (("answers", answers), ("safety", safety)):
+        d["agents"]["roles"][role]["environment"] = {"backend": backend}
+    return d
+
+
 @pytest.mark.parametrize(
     "edit, error",
     [
@@ -135,6 +144,41 @@ def test_six_lane_spec_loads(tmp_path):
         (lambda d: d.update(environment={"backend": "docker"}) or d.update(compute="slurm"),
          "compute slurm runs rootless"),
         (lambda d: d["loop"].update(on=["slack.mention"]), "expected message_board.<name>"),
+        # one sandbox backend: the board over the network all the same (no socket to mount)
+        (lambda d: d["resources"]["message_board"].update(transport="unix"),
+         "resources.message_board.transport: roles on a sandbox or on different backends"),
+        # harness: the run's, or every role's (as agents.count vs agents.roles)
+        (lambda d: d["agents"]["roles"]["safety"].update(harness="pi"),
+         "set harness in every role of agents.roles, or only at the top level"),
+        (lambda d: [r.update(harness="pi") for r in d["agents"]["roles"].values()]
+         and d.update(harness="pi"), "set harness at the top level or in every role, not both"),
+        # environment: the same rule, and each backend check per role
+        (lambda d: d["agents"]["roles"]["safety"].update(environment={"backend": "docker"}),
+         "set environment in every role of agents.roles, or only at the top level"),
+        (lambda d: on(d, "docker", "docker").update(environment={"backend": "docker"}),
+         "set environment at the top level or in every role, not both"),
+        (lambda d: on(d, "docker", "hf-sandbox").update(
+            success_check={"service": "puzzle", "command": "check"}),
+         "success_check requires a docker or podman sidecar: role safety runs on hf-sandbox"),
+        (lambda d: on(d, "docker", "e2b")["limits"].update(trial_hours=23.5),
+         "e2b caps a sandbox at 24 h: limits.trial_hours plus safety's turn_timeout"),
+        (lambda d: on(d, "hf-sandbox", "docker").update(compute="hf-jobs"),
+         "compute hf-jobs cannot run containers"),
+        (lambda d: on(d, "podman", "hf-sandbox")["resources"].update(spawn={}),
+         r"resources.spawn needs a mount: use backend docker or podman \(role safety"),
+        (lambda d: on(d, "docker", "hf-sandbox")["resources"]["message_board"].pop("url"),
+         "role safety runs on a sandbox: agents reach the board over the network, so it can't "
+         "be a local board: set message_board.url or space_id"),
+        # mixed backends: every role reaches the board and the world over the network
+        (lambda d: on(d, "docker", "podman")["resources"]["message_board"].pop("url"),
+         "the roles use different backends: agents reach the board over the network"),
+        (lambda d: on(d, "docker", "hf-sandbox")["resources"]["message_board"].update(
+            transport="unix"), "resources.message_board.transport: roles on a sandbox or on different backends"),
+        (lambda d: on(d, "docker", "hf-sandbox")["resources"].update(
+            world={"url": "http://world.example", "transport": "unix"}),
+         "resources.world.transport: roles on a sandbox or on different backends"),
+        (lambda d: on(d, "docker", "podman")["resources"].update(
+            world={"url": "http://127.0.0.1:8770"}), "resources.world.url: roles on different"),
     ],
 )
 def test_spec_checks(tmp_path, edit, error):
@@ -142,6 +186,51 @@ def test_spec_checks(tmp_path, edit, error):
     edit(data)
     with pytest.raises(ValidationError, match=error):
         six_lane_spec(tmp_path, yaml.safe_dump(data))
+
+
+@pytest.mark.parametrize("edit, error", [
+    # Codex runs OpenAI's models only, Claude Code Anthropic's, each with its own key
+    (lambda d: d.update(harness="codex"),
+     r"agents.roles.answers: harness codex runs only models at https://api.openai.com"),
+    (lambda d: d.update(harness="claude-code", inference={
+        "urls": ["https://api.openai.com/v1"], "api_key_env": "OPENAI_KEY"}),
+     "harness claude-code runs only models at https://api.anthropic.com"),
+    (lambda d: d.update(harness="codex", inference={"urls": ["https://api.openai.com/v1"]}),
+     "inference.api_key_env: name the secret holding the role's OPENAI_API_KEY"),
+    # plain http, or another port: the key would leave unencrypted or elsewhere
+    (lambda d: d.update(harness="codex", inference={
+        "urls": ["http://api.openai.com/v1"], "api_key_env": "K"}),
+     "harness codex runs only models at https://api.openai.com"),
+    (lambda d: d.update(harness="claude-code", inference={
+        "urls": ["https://api.anthropic.com:8443"], "api_key_env": "K"}),
+     "harness claude-code runs only models at https://api.anthropic.com"),
+    # a reasoning level the harness does not take (Claude Code has no "minimal")
+    (lambda d: d.update(harness="claude-code", inference={
+        "urls": ["https://api.anthropic.com"], "api_key_env": "K", "reasoning_effort": "minimal"}),
+     "inference.reasoning_effort: harness claude-code does not take minimal"),
+    # an api_format the harness's Harbor class does not speak
+    (lambda d: d.update(harness="claude-code", inference={
+        "urls": ["https://api.anthropic.com"], "api_key_env": "K",
+        "api_format": "openai_chat_completions"}),
+     "inference.api_format: harness claude-code speaks anthropic_messages, not "
+     "openai_chat_completions"),
+])
+def test_compile_refuses_other_harness_pairings(tmp_path, edit, error):
+    data = load_spec_yaml(COMPILE)
+    data["agents"]["roles"]["safety"].pop("inference")
+    edit(data)
+    for name in ("team.md", "answers.md", "round.md"):
+        (tmp_path / name).write_text("x")
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match=error):
+        compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+
+
+def test_a_slurm_spec_without_a_backend_runs_podman(tmp_path):
+    data = load_spec_yaml(LANES)
+    data.pop("environment")
+    data["compute"] = "slurm"
+    assert six_lane_spec(tmp_path, yaml.safe_dump(data)).environment.backend == "podman"
 
 
 def test_unset_variable_without_default(tmp_path):
@@ -335,7 +424,8 @@ def test_servers_on_this_machine_need_agents_on_it(tmp_path, edit, error):
 
 def test_a_space_board_is_public_and_on_one_worker(tmp_path):
     """A worker deploys a space_id board (and rotates its operator token): one worker per run,
-    and a private Space's gate would need the workers' Hub token in every container."""
+    and a private Space only where agents mount the worker's proxy socket (no Hub token in any
+    container)."""
     data = load_spec_yaml(COMPILE)
     data["resources"]["message_board"] = {"space_id": "ns/board", "channels": ["general"]}
     for name in ("team.md", "answers.md", "round.md"):
@@ -356,6 +446,13 @@ def test_a_space_board_is_public_and_on_one_worker(tmp_path):
     data["agents"]["roles"]["answers"].pop("ramp", None)
     h = compiled().types["answers"]
     assert "HF_TOKEN" in h.secrets  # the worker deploys the Space with it
+    # podman on Slurm: agents go through the worker's proxy, so the Space may be private
+    data["resources"]["message_board"].pop("private")
+    data.update(environment={"backend": "podman"}, compute="slurm", bucket_id="ns/b")
+    compiled()
+    data["resources"]["message_board"]["transport"] = "http"  # no socket: refused again
+    with pytest.raises(ValueError, match="private: set it to false: agents never get a Hub token"):
+        compiled()
 
 
 def test_roles_sharing_the_run_loop_split_its_reserve(tmp_path):
@@ -534,8 +631,6 @@ def test_a_role_name_prefix_reaches_its_type_and_needs_words_naming(tmp_path):
 
 
 def test_naming_consecutive_id_updates_never_rename_running_agents(tmp_path):
-    from legion.ops import SpecError, keep_pins
-
     old = consecutive_swarm(tmp_path)
     grown = consecutive_swarm(tmp_path, reviewers=3)  # the last role may grow
     keep_pins(old, grown)
@@ -553,8 +648,6 @@ def test_naming_consecutive_id_updates_never_rename_running_agents(tmp_path):
 def test_one_task_per_agent_refuses_a_resize_in_a_run(tmp_path):
     """A type whose agents each run their own task (sources.pin_tasks): an update keeps the
     pinned map, so a count that changes the agents is refused, never an agent without a task."""
-    from legion.ops import SpecError, keep_pins
-
     def swarm(count):
         (tmp_path / "spec.yaml").write_text(
             "name: crew\nmodel: m\nnaming: consecutive-id\ntask:\n"
@@ -576,8 +669,6 @@ def test_naming_consecutive_id_a_raised_ramp_gets_consecutive_names(tmp_path, st
     """The last role's ramp raised (count 1 -> 3): its new agents get agent-NNN names, never
     `<type>-NNNN` (the ramp is compared too, not only the replicas, which a ramp keeps at 0)."""
     from legion.controller.naming import replica_names
-    from legion.ops import keep_pins
-
     old = consecutive_swarm(tmp_path, ramp="{start: 1, add: 1, every: 10m}")
     raised = consecutive_swarm(tmp_path, reviewers=3, ramp="{start: 1, add: 1, every: 10m}")
     assert raised.types["reviewer"].replicas == old.types["reviewer"].replicas == 0
@@ -601,6 +692,102 @@ async def test_the_controller_refuses_a_naming_change_in_a_running_swarm(tmp_pat
     assert r.status_code == 400 and "names never change in a run" in r.text, r.text
 
 
+def test_each_role_runs_its_own_harness(tmp_path):
+    """Pi, Codex and Claude Code in one run: each role's type gets its harness, and Pi's (the
+    default) compiles as it did before."""
+    data = load_spec_yaml(COMPILE)
+    roles = data["agents"]["roles"]
+    roles["answers"]["harness"] = "pi"
+    roles["safety"].update(harness="codex", model="gpt-x",
+                           inference={"urls": ["https://api.openai.com/v1"], "api_key_env": "OAI"})
+    roles["review"] = {"harness": "claude-code", "model": "claude-x", "pricing": [3, 15, 0.3],
+                       "inference": {"urls": ["https://api.anthropic.com"],
+                                     "api_key_env": "ANTH"}}
+    for name in ("team.md", "answers.md", "round.md"):
+        (tmp_path / name).write_text("x")
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    swarm = compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+    assert {n: ts.harbor.config.get("harness") for n, ts in swarm.types.items()} == {
+        "answers": None, "safety": "codex", "review": "claude-code"}
+    # the worker rebuilds each type's config: it validates as a one-role spec of that harness
+    assert Spec.model_validate(swarm.types["review"].harbor.config).harness == "claude-code"
+    assert {n: ts.resolved_model.inference.key_env for n, ts in swarm.types.items()} == {
+        "answers": "HF_INFERENCE_TOKEN", "safety": "OAI", "review": "ANTH"}
+    # api_format left unset: the one API Harbor's Codex and Claude Code classes speak; Pi's role
+    # keeps the run's block as written
+    assert {n: ts.resolved_model.inference.api_format for n, ts in swarm.types.items()} == {
+        "answers": "openai_chat_completions", "safety": "openai_responses",
+        "review": "anthropic_messages"}
+    assert swarm.types["answers"].inference is None
+    assert role_lines(swarm) == [
+        "role answers: harness pi, model Qwen/Qwen3.8-27B, backend hf-sandbox",
+        "role review: harness claude-code, model claude-x, backend hf-sandbox",
+        "role safety: harness codex, model gpt-x, backend hf-sandbox"]
+    # every role on the run's block (one provider, one max_working): resolved there, once
+    data.update(harness="codex", inference={"urls": ["https://api.openai.com/v1"],
+                                            "api_key_env": "OAI", "reasoning_effort": "off"})
+    data["agents"]["roles"] = {"answers": roles["answers"] | {"harness": None},
+                               "safety": {"pricing": [3, 15, 0.3],
+                                          "workers": {"agents_per_worker": 1, "max_extra": 2}}}
+    data["agents"]["roles"]["answers"].pop("harness")
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    swarm = compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+    assert swarm.inference.api_format == "openai_responses"
+    assert {n: (ts.inference, ts.resolved_model.provider_name) for n, ts in swarm.types.items()} == {
+        "answers": (None, "inference"), "safety": (None, "inference")}
+    assert reasoning_effort("codex", swarm.inference) == "none"  # Codex's word for Pi's "off"
+    # its dump (run.json) compiles again: api_format stays unset, so Harbor's still applies
+    spec = Spec.load(tmp_path / "spec.yaml", env={})
+    again = compile_spec(Spec.model_validate(spec.model_dump(mode="json")), TASK)
+    assert again.inference.api_format == "openai_responses"
+
+
+def test_each_role_runs_on_its_own_backend(tmp_path):
+    """A role's type gets its environment and only its backend's worker secrets."""
+    data = load_spec_yaml(COMPILE)
+    data.pop("environment")
+    roles = data["agents"]["roles"]
+    roles["answers"]["environment"] = {"backend": "podman"}
+    roles["safety"]["environment"] = {"backend": "e2b"}
+    roles["review"] = {"environment": {"backend": "hf-sandbox", "flavor": "cpu-upgrade"}}
+    for name in ("team.md", "answers.md", "round.md"):
+        (tmp_path / name).write_text("x")
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    swarm = compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+    types = swarm.types
+    assert {n: ts.harbor.config["environment"] for n, ts in types.items()} == {
+        "answers": {"backend": "podman", "flavor": None},
+        "review": {"backend": "hf-sandbox", "flavor": "cpu-upgrade"},
+        "safety": {"backend": "e2b", "flavor": None}}
+    assert {n: ts.secrets for n, ts in types.items()} == {
+        "answers": ["MSGBOARD_OPERATOR_TOKEN"],
+        "review": ["MSGBOARD_OPERATOR_TOKEN", "HF_TOKEN"],
+        "safety": ["MSGBOARD_OPERATOR_TOKEN", "E2B_API_KEY"]}
+    worker = Spec.model_validate(types["safety"].harbor.config)  # as the worker rebuilds it
+    assert worker.environment.backend == "e2b"
+    spec = Spec.load(tmp_path / "spec.yaml", env={})  # run.json's dump validates again
+    assert Spec.model_validate(spec.model_dump(mode="json")).roles() == spec.roles()
+    # the podman role's key may not be the run's Hub token either: the run starts sandboxes
+    roles["answers"]["inference"] = {"hf_router": {}}
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match=r"agents.roles.answers.inference.api_key_env: HF_TOKEN"):
+        compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+    # every role reaches the board over the network; a single-backend run keeps its transport
+    # (test_compile_gives_one_harbor_type_per_role)
+    assert all(ts.harbor.resources["message_board"]["transport"] == "http"
+               for ts in types.values())
+
+
+def test_launch_warns_that_board_rules_over_http_are_not_enforced(tmp_path):
+    data = load_spec_yaml(COMPILE)
+    data["resources"]["message_board"]["rules"] = {"max_len": 1000}
+    for name in ("team.md", "answers.md", "round.md"):
+        (tmp_path / name).write_text("x")
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    swarm = compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)  # hf-sandbox: http
+    assert check_spec(swarm, str(tmp_path / "spec.yaml"))[1] == [UNENFORCED]
+
+
 def test_e2b_workers_get_the_e2b_key_not_the_hub_token(tmp_path):
     data = load_spec_yaml(COMPILE)
     data["environment"] = {"backend": "e2b"}
@@ -617,4 +804,59 @@ def test_e2b_workers_get_the_e2b_key_not_the_hub_token(tmp_path):
     data.update(compute="slurm", bucket_id="ns/b")
     (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
     with pytest.raises(ValueError, match="compute slurm keeps E2B_API_KEY"):
+        Spec.load(tmp_path / "spec.yaml", env={})
+
+
+def test_a_gateway_runs_on_sandbox_hf_jobs_workers(tmp_path):
+    data = load_spec_yaml(COMPILE)
+    data.update(environment={"backend": "e2b"}, compute="hf-jobs", namespace="ns", bucket_id="ns/b")
+    data["resources"]["world"] = {"url": "https://world.example", "transport": "gateway"}
+    for name in ("team.md", "answers.md", "round.md"):
+        (tmp_path / name).write_text("x")
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match="world transport gateway needs resources.gateway"):
+        Spec.load(tmp_path / "spec.yaml", env={})
+    data["resources"]["gateway"] = {}
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    Spec.load(tmp_path / "spec.yaml", env={})
+    data["environment"] = {"backend": "hf-sandbox"}  # the other sandbox backend
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    Spec.load(tmp_path / "spec.yaml", env={})
+    # roles on both sandbox backends: the world keeps the gateway, the board goes on http
+    mixed = yaml.safe_load(yaml.safe_dump(data))
+    mixed.pop("environment")
+    for role, backend in zip(mixed["agents"]["roles"].values(), ["hf-sandbox", "e2b"]):
+        role["environment"] = {"backend": backend}
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(mixed))
+    resources = Spec.load(tmp_path / "spec.yaml", env={}).resources
+    assert (resources["world"]["transport"], resources["message_board"]["transport"]) == (
+        "gateway", "http")
+    inference = data.get("inference")
+    # every API the gateway relays: Responses on Pi, Messages on Claude Code (key and URL kept)
+    data["inference"] = {"urls": ["https://m.example/v1"], "api_format": "openai_responses",
+                         "api_key_env": "M_KEY"}
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+    data["inference"] = {"urls": ["https://api.anthropic.com"], "api_key_env": "ANTH"}
+    claude = yaml.safe_load(yaml.safe_dump({**data, "harness": "claude-code"}))
+    claude["agents"]["roles"]["safety"].pop("inference")  # its own vLLM block: on the run's
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(claude))
+    swarm = compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK)
+    assert {ts.resolved_model.inference.api_format for ts in swarm.types.values()} == {
+        "anthropic_messages"}
+    data["inference"] = inference
+    data["environment"] = {"backend": "e2b"}
+    env = {"name": "ants", "upstream": "http://u", "secret_env": "ANT_ENV_SECRET",
+           "credential_env": "ANT_TOKEN_{seat}", "headers": {"Authorization": "{credential}"},
+           "tools": {"observe": {"method": "GET", "path": "/v1/observe"}}}
+    data["resources"]["world"] = {"transport": "gateway", "env": env}
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match="world.env needs naming: consecutive-id"):
+        Spec.load(tmp_path / "spec.yaml", env={})
+    data["naming"] = "consecutive-id"
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    Spec.load(tmp_path / "spec.yaml", env={})
+    data["compute"] = "local"  # sandboxes cannot reach this machine
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
+    with pytest.raises(ValueError, match=r"resources.gateway needs a sandbox backend \(e2b, hf-sandbox\) on compute hf-jobs"):
         Spec.load(tmp_path / "spec.yaml", env={})

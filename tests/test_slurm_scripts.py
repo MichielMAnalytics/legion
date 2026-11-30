@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import subprocess
 import time
 from pathlib import Path
@@ -13,16 +14,17 @@ from pathlib import Path
 import pytest
 
 GENERIC = Path(__file__).parent.parent / "scripts" / "slurm"
+SHELL = sorted(p for p in GENERIC.iterdir() if p.suffix in (".sh", ".sbatch"))  # not registries.conf
 
 
-@pytest.mark.parametrize("name", sorted(p.name for p in GENERIC.iterdir()))
+@pytest.mark.parametrize("name", [p.name for p in SHELL])
 def test_generic_scripts_parse(name):
     assert subprocess.run(["bash", "-n", str(GENERIC / name)], check=False).returncode == 0
 
 
 @pytest.mark.skipif(shutil.which("shellcheck") is None, reason="shellcheck not installed")
 def test_generic_scripts_pass_shellcheck():
-    r = subprocess.run(["shellcheck", "-x", "-S", "warning", *sorted(GENERIC.iterdir())],
+    r = subprocess.run(["shellcheck", "-x", "-S", "warning", *SHELL],
                        cwd=GENERIC, capture_output=True, text=True, check=False)
     assert r.returncode == 0, r.stdout
 
@@ -85,11 +87,15 @@ while [ $# -gt 0 ]; do
     *) break;;
   esac
 done
-case ${{1:-}} in info) echo "$root";; unshare) shift; "$@";; esac
+case ${{1:-}} in
+  info) [ -d "$HOME" ] && [ -d "${{TMPDIR:-/tmp}}" ] && echo "$root";;
+  unshare) shift; "$@";;
+esac
 """
 
 
-def test_harbor_worker_runs_on_the_node_with_the_jobs_own_podman(tmp_path):
+@pytest.mark.parametrize("controller_home_exists", [True, False])
+def test_harbor_worker_runs_on_the_node_with_the_jobs_own_podman(tmp_path, controller_home_exists):
     """LEGION_HARNESS=harbor: no container even with an image set; legion-worker runs here with
     the upstream podman setup (this job's storage, podman-compose, health checks), gets its
     secrets in the file only (and the health checks none), git gets the HF token for
@@ -108,6 +114,7 @@ def test_harbor_worker_runs_on_the_node_with_the_jobs_own_podman(tmp_path):
 for _ in $(seq 100); do [ -s {health} ] && break; sleep 0.05; done  # the health checks started
 {{ echo "compose=$PODMAN_COMPOSE_PROVIDER podman=$(command -v podman) env_token=${{HF_TOKEN:-none}}"
   echo "xdg=$XDG_RUNTIME_DIR git_prompt=$GIT_TERMINAL_PROMPT"
+  echo "home=$HOME tmp=${{TMPDIR:-unset}}"
   podman info --format '{{{{.Store.GraphRoot}}}}'; cat "$LEGION_WORKER_SECRETS_FILE"
   printf 'protocol=https\\nhost=huggingface.co\\n\\n' | git credential fill | grep password=
   env | grep -c hf_tok; }} > {log}
@@ -117,14 +124,19 @@ exit 75""", env_extra="LEGION_HARNESS=harbor\n", cluster_extra=f"CONTAINER_IMAGE
     (venv / "bin" / "podman-compose").chmod(0o755)
     (venv / "bin" / "python").write_text(
         f'#!/bin/bash\necho "$* hf=${{HF_TOKEN:-none}} legion=${{LEGION_TOKEN:-none}}" > {health}\n')
+    inherited = tmp_path if controller_home_exists else tmp_path / "controller-node-only"
     r = subprocess.run(["bash", str(script), str(env_file)],
-                       env={"PATH": f"{stubs}:{os.environ['PATH']}", "HOME": str(tmp_path)},
+                       env={"PATH": f"{stubs}:{os.environ['PATH']}", "HOME": str(inherited),
+                            "TMPDIR": str(inherited)},
                        capture_output=True, text=True, timeout=30, check=False)
     assert r.returncode == 75, r.stdout + r.stderr  # legion-worker's exit code, through the wait
-    compose, xdg, graphroot, *secrets, password, in_env = log.read_text().splitlines()
+    compose, xdg, home, graphroot, *secrets, password, in_env = log.read_text().splitlines()
     local = Path(graphroot).parent
     try:
         assert (local / "hf-token").stat().st_mode & 0o777 == 0o600
+        expected = (f"home={tmp_path} tmp={tmp_path}" if controller_home_exists
+                    else f"home={local}/home tmp=unset")
+        assert home == expected
     finally:
         shutil.rmtree(local)  # the job's /tmp takes it on the cluster
     assert (password, in_env) == ("password=hf_tok", "0")
@@ -167,3 +179,77 @@ while :; do sleep 0.05; done""", env_extra="LEGION_HARNESS=harbor\n")
     shutil.rmtree(Path((tmp_path / "podman.log").read_text().split()[1]).parent)  # the job's /tmp
     assert p.returncode == 0 and log.read_text() == "term\n", out
     assert "forwarding to legion-worker" in out
+
+
+def test_vllm_rejects_occupied_port(tmp_path):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        r = subprocess.run(["bash", str(GENERIC / "serve-vllm.sbatch"), "requested"],
+                           env={**os.environ, "PORT": str(listener.getsockname()[1])},
+                           capture_output=True, text=True, timeout=10, check=False)
+    assert r.returncode != 0
+    assert "Address already in use" in r.stderr
+    assert "serving " not in r.stdout
+
+
+def test_vllm_preflight_allows_time_wait(tmp_path):
+    # Close the accepted connection first, leaving the server side in TIME_WAIT.
+    with socket.socket() as listener, socket.socket() as client:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        client.connect(("127.0.0.1", port))
+        conn, _ = listener.accept()
+        conn.close()
+        assert client.recv(1) == b""
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    for name, body in {"srun": "exit 1", "mkdir": "exit 0", "sleep": "exit 0"}.items():
+        path = stubs / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+    r = subprocess.run(["bash", str(GENERIC / "serve-vllm.sbatch"), "requested"],
+                       env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}",
+                            "PORT": str(port), "USER": "test"},
+                       capture_output=True, text=True, timeout=10, check=False)
+    assert r.returncode != 0
+    assert "exited during startup" in r.stderr, r.stdout + r.stderr
+    assert "Cannot start vLLM on port" not in r.stderr
+
+
+@pytest.mark.parametrize("response,server,expected,args,override", [
+    ('{"data": [{"id": "alias"}]}', "/bin/sleep 1", True, ["--served-model-name", "alias"], ""),
+    ('{"data": [{"id": "alias"}]}', "/bin/sleep 1", True,
+     ["--served_model_name", "old", "--served-model-name=alias"], ""),
+    ('{"data": [{"id": "alias"}]}', "/bin/sleep 1", True,
+     ["--served-model-name", "old", "--served_model_name", "alias", "another"], ""),
+    ('{"data": [{"id": "alias"}]}', "/bin/sleep 1", True, ["--config", "config.yaml"], "alias"),
+    ('{"data": [{"id": "other"}]}', "/bin/sleep 1", False, ["--served-model-name", "alias"], ""),
+    ('{"data": [{"id": "alias"}]}', "exit 1", False, ["--served-model-name", "alias"], ""),
+])
+def test_vllm_readiness_checks_model_and_process(tmp_path, response, server, expected, args, override):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    for name, body in {
+        "srun": server,
+        "curl": f"sleep 0.1\nprintf '%s' '{response}'",
+        "sleep": "/bin/sleep 0.1",
+        "mkdir": "exit 0",
+    }.items():
+        path = stubs / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+    r = subprocess.run(["bash", str(GENERIC / "serve-vllm.sbatch"), "requested",
+                        *args],
+                       env={**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}", "PORT": str(port),
+                            "USER": "test", "READINESS_MODEL_ID": override},
+                       capture_output=True, text=True, timeout=10, check=False)
+    assert ("serving requested" in r.stdout) is expected, r.stdout + r.stderr
+    assert (r.returncode == 0) is expected, r.stdout + r.stderr
+    if not expected:
+        assert "exited during startup" in r.stderr

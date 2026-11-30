@@ -14,8 +14,9 @@ from typer.testing import CliRunner
 
 import legion.harbor
 from legion import cli, rundir
+from legion.harbor import env as env_world
 from legion.harbor import sources
-from legion.ops import SpecError, check_spec, read_spec
+from legion.ops import UNENFORCED, SpecError, check_spec, read_spec
 
 EXPERIMENTS = Path(__file__).parents[2] / "experiments"
 FIXTURES = Path(__file__).parents[1] / "fixtures"
@@ -126,7 +127,8 @@ def experiment_spec(monkeypatch, pins, name, rev, env=None):
     path = EXPERIMENTS / name
     path = path / "spec.yaml" if path.is_dir() else path
     swarm = read_spec(str(path))
-    assert check_spec(swarm, str(path))[1] == []  # no refusals, no warnings
+    # no refusals, no warnings but board rules a sandbox run cannot enforce (pybot's)
+    assert set(check_spec(swarm, str(path))[1]) <= {UNENFORCED}
     assert all(ts.harbor.task["task"]["git_commit_id"] == "a" * 40 for ts in swarm.types.values())
     return swarm
 
@@ -144,12 +146,25 @@ def test_a_slurm_podman_spec_with_board_rules_compiles(monkeypatch, pins):
 
 
 def test_the_pybot_spec_compiles(monkeypatch, pins):
-    env = {"PYBOT_TASK_REVISION": "c" * 40, "BUCKET_ID": "ns/runs",
-           "BOARD_URL": "https://board.example", "WORLD_URL": "https://world.example",
-           "PYBOT_REPO": "ns/bot"}
-    swarm = experiment_spec(monkeypatch, pins, "pybot", "c" * 40, env)
+    monkeypatch.delenv("PYBOT_TASK_REVISION", raising=False)  # the spec's default: the pinned commit
+    env = {"BUCKET_ID": "ns/runs", "BOARD_URL": "https://board.example",
+           "WORLD_URL": "https://world.example", "PYBOT_REPO": "ns/bot"}
+    swarm = experiment_spec(monkeypatch, pins, "pybot",
+                            "8b9329d60446fc9212ba32b24ee80353474ef1f9", env)
     assert (swarm.types["steward"].name_prefix, swarm.types["answers"].name_prefix) == (
         "steward-", None)
+
+
+def test_the_antbench_spec_compiles(monkeypatch, pins):
+    """The launcher compiles it; the world job's env launcher reads its block and roster."""
+    env = {"BUCKET_ID": "ns/runs", "ANTBENCH_TASK_REPO": "ns/tasks",
+           "ANTBENCH_TASK_REVISION": "c" * 40}
+    swarm = experiment_spec(monkeypatch, pins, "antbench", "c" * 40, env)
+    ts = swarm.types["agent"]
+    assert {"E2B_API_KEY", "ANTBENCH_ENV_SECRET"} <= set(ts.secrets)
+    config, _ = env_world.load(EXPERIMENTS / "antbench" / "spec.yaml", {})
+    # the worker expands the prefix: HF Jobs sets it only inside the network group
+    assert config.upstream == "http://${HF_NETWORK_GROUP_PREFIX}antbench:8000"
 
 
 def test_links_in_the_shipped_folders_and_init(tmp_path, pins):
@@ -207,6 +222,21 @@ def test_the_mini_swarm_spec_compiles(monkeypatch, pins):
     assert (hj.flavor, hj.vllm_args, hf.inference.api_key_env) == (
         "h200", ["max_model_len=131072"], "HF_INFERENCE_TOKEN")
     assert hj.timeout == "3300s"  # startup_timeout 30m + run_timeout_seconds 600 + 15m
+    # mixed.yaml: one agent per harness, the same names, task and loop; Codex on e2b here
+    for key in ("OPENAI_MODEL", "ANTHROPIC_MODEL", "PI_BACKEND", "CLAUDE_BACKEND"):
+        monkeypatch.delenv(key, raising=False)
+    mixed = experiment_spec(monkeypatch, pins, "mini-swarm/mixed.yaml",
+                            "d0e1fee0f1036a80d5400d67f7fad9143668ba94",
+                            {"BOARD_URL": "https://board.example", "CODEX_BACKEND": "e2b"})
+    assert {n: (t.harbor.config.get("harness"), t.harbor.config["environment"]["backend"],
+                t.resolved_model.inference.key_env, t.secrets) for n, t in mixed.types.items()} == {
+        "pi": (None, "hf-sandbox", "HF_INFERENCE_TOKEN", ["MSGBOARD_OPERATOR_TOKEN", "HF_TOKEN"]),
+        "codex": ("codex", "e2b", "OPENAI_API_KEY", ["MSGBOARD_OPERATOR_TOKEN", "E2B_API_KEY"]),
+        "claude": ("claude-code", "hf-sandbox", "ANTHROPIC_API_KEY",
+                   ["MSGBOARD_OPERATOR_TOKEN", "HF_TOKEN"])}
+    assert mixed.types["pi"].harbor.roster == {
+        "agent-001": "pi", "agent-002": "codex", "agent-003": "claude"}
+    assert mixed.types["pi"].loop == ts.loop
 
 
 def test_the_escape_room_spec_compiles(monkeypatch, pins):

@@ -36,6 +36,17 @@ def test_the_hf_router_is_the_default():
     assert r.pricing == [0, 0, 0]
 
 
+@pytest.mark.parametrize("block, key", [
+    ({"urls": ["http://gpu-01:8000/v1"]}, None),
+    ({"hf_router": {}}, "HF_TOKEN"),
+    ({"hf_jobs": {"flavor": "a100-large", "tool_call_parser": "hermes"}}, "HF_TOKEN")])
+def test_an_empty_api_key_env_is_unset(block, key):
+    """`api_key_env: ${KEY_ENV:-}` left empty: the block's own default key, as if unset."""
+    inference = Inference(**block, api_key_env="")
+    assert inference.api_key_env is None and inference.key_env == key
+    assert inference == Inference(**block)
+
+
 @pytest.mark.parametrize("namespace", [" ", "my org", "org\n", "org\r\nX-HF-Bill-To: other",
                                        "org/other", "ümlaut", "_org"])
 def test_both_spec_forms_reject_malformed_namespace(namespace):
@@ -104,6 +115,8 @@ def test_concurrent_runs_spread_their_same_named_agents():
     ({"urls": ["http://a/v1", "http://a/v1/"]}, "must not repeat a URL"),
     ({"urls": []}, "at least one URL"),
     ({"metrics": True}, "it needs urls"),
+    ({"urls": ["http://a/v1"], "metrics": True, "preflight": False}, "preflight: false keeps"),
+    ({"api_format": "google_generate_content"}, "openai_chat_completions"),
     ({"api_key_env": "hf_abc-123"}, "env var name"),
     ({"max_working": 0}, "greater than or equal to 1"),
     ({"hf_router": {"provider": "deepinfra:fast"}}, "must be a name"),
@@ -111,6 +124,14 @@ def test_concurrent_runs_spread_their_same_named_agents():
 ])
 def test_block_validation(inference, needle):
     assert needle in err({"a": {**HB, "model": "m"}}, inference)
+
+
+@pytest.mark.parametrize("api_format", ["openai_responses", "anthropic_messages"])
+@pytest.mark.parametrize("router", [{}, {"hf_router": {"provider": "deepinfra"}}])
+def test_the_router_only_accepts_chat_completions(api_format, router):
+    inference = {**router, "api_format": api_format}
+    msg = err({"a": {**HB, "model": "Qwen/Qwen3.8-27B"}}, inference)
+    assert "hf_router requires api_format: openai_chat_completions" in msg
 
 
 def test_a_type_runs_on_its_own_block():

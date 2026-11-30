@@ -211,6 +211,10 @@ def loop_problems(spec: SwarmSpec) -> tuple[list[str], list[str]]:
     return refused, warnings
 
 
+UNENFORCED = ("warning: resources.message_board.rules are not enforced: agents reach the board "
+              "over the network (transport http), which has no rule proxy")
+
+
 def check_spec(spec: SwarmSpec, spec_file: str):
     """(the folder's packed tools bundle or None, warnings), or SpecError with the loop
     settings this version cannot run or a bad tools folder (`done["warnings"]` then)."""
@@ -220,14 +224,27 @@ def check_spec(spec: SwarmSpec, spec_file: str):
     refused, warnings = loop_problems(spec)
     if refused:
         raise SpecError(refused)
+    if any(ts.harbor and (board := ts.harbor.resources.get("message_board") or {})
+           and board.get("rules") and board.get("transport") == "http"
+           for ts in spec.types.values()):
+        warnings.append(UNENFORCED)
     try:
         return prepare(spec, spec_file), warnings
     except ToolsError as e:
         raise SpecError([f"{spec_file}: tools: {e}"], {"warnings": warnings}) from None
 
 
+def role_lines(spec: SwarmSpec) -> list[str]:
+    """Each Harbor role's resolved harness, model and backend, as `launch` and `init` print them."""
+    return [f"role {name}: harness {ts.harbor.config.get('harness', 'pi')}, model {ts.model}, "
+            f"backend {(ts.harbor.config.get('environment') or {}).get('backend', 'podman')}"
+            for name, ts in spec.types.items() if ts.harbor]
+
+
 def provider_backed(spec: SwarmSpec) -> bool:
-    return any(ts.resolved_model is not None for ts in spec.types.values())
+    """A type's model is on a block preflight probes (not `preflight: false`)."""
+    return any(ts.resolved_model is not None and ts.resolved_model.inference.preflight
+               for ts in spec.types.values())
 
 
 def has_servers(spec: SwarmSpec) -> bool:
@@ -317,11 +334,13 @@ def probe_targets(spec: SwarmSpec) -> set[tuple]:
     """What preflight probes per type: its model on its block, sent as `request_model` to its
     endpoints, with the block's key and headers. An update probes again when this changes."""
     return {(r.qualified, r.request_model, tuple(r.inference.endpoints), r.inference.key_env,
-             tuple(sorted(r.headers.items())))
-            for ts in spec.types.values() if (r := ts.resolved_model) is not None}
+             r.inference.api_format, tuple(sorted(r.headers.items())))
+            for ts in spec.types.values()
+            if (r := ts.resolved_model) is not None and r.inference.preflight}
 
 
 def unprobed(spec: SwarmSpec) -> list[str]:
+    """The models requiring a preflight result, including configuration opt-outs."""
     return sorted({ts.resolved_model.qualified for ts in spec.types.values()
                    if ts.resolved_model is not None})
 
@@ -382,7 +401,8 @@ def launch(api: Client, spec: SwarmSpec, spec_file: str, *, env_files=(),
            source: dict[str, str] | None = None, types: list[str] | None = None, agents: list[str] | None = None,
            preflight: bool | None = None, strict: bool = False,
            checked: tuple[Any, list[str]] | None = None,
-           say: Callable[[str], None] = lambda _: None, hold: bool = False) -> dict[str, Any]:
+           say: Callable[[str], None] = lambda _: None, hold: bool = False,
+           start_controller: bool = True) -> dict[str, Any]:
     """`legion launch` (docs/live.md "Lifecycle") on a spec read with `read_spec`. First, when
     no controller answers (always with `compute: local`): `up` starts the run's controller
     (and world), which restores its checkpoint. Missing on the controller: created; refused
@@ -400,7 +420,8 @@ def launch(api: Client, spec: SwarmSpec, spec_file: str, *, env_files=(),
     and world, the controller restoring every swarm held and released (as `legion stop
     --release`), so `legion update` can change the spec before any worker starts; nothing is
     created or resumed. "held" is the swarm's holds, or None when the controller has no such
-    swarm. Refused when a controller already answers."""
+    swarm. Refused when a controller already answers. Set `start_controller=False` when
+    reconciling a submission whose original controller must still be live."""
     bundle, warnings = checked or check_spec(spec, spec_file)
     done: dict[str, Any] = {"warnings": warnings}
     try:
@@ -416,6 +437,8 @@ def launch(api: Client, spec: SwarmSpec, spec_file: str, *, env_files=(),
             except SpecError as e:
                 raise SpecError(e.lines, done) from None
             if spec.compute.kind == "local" or not api.answers():
+                if not start_controller:
+                    raise SpecError(["the original controller is no longer reachable"], done)
                 try:
                     started = up(api, spec, spec_file, env_files, say=say, hold=hold)
                 except SpecError as e:
@@ -549,6 +572,10 @@ def update(api: Client, spec: SwarmSpec, spec_file: str, *, env_files=(),
         if bad:
             raise SpecError([*bad, ("preflight failed: not updating (fix the provider or pass "
                                     "--skip-preflight)")])
+    elif strict and ((check and unprobed(spec)) or any(
+            (r := ts.resolved_model) is not None and not r.inference.preflight
+            for ts in spec.types.values())):
+        raise SpecError(["--strict: not updating unverified models"])
     spec.tools_version = None
     names: tuple[list[str], list[str]] | None = None
     if bundle is not None:
@@ -644,6 +671,7 @@ def release_wait(api: Client, swarm: str, *,
 
 
 LOCAL_START_S = 120.0  # s `start_local` waits for a local controller to come up
+LOCAL_STOP_S = VERIFY_WAIT + 30 + 120  # verifier grace plus bundle and shutdown cleanup
 LOCAL_DIR = Path(".legion")  # the local run's data dir and launch.log, in the working directory
 
 
@@ -688,12 +716,15 @@ def start_local(spec: SwarmSpec, spec_file: str, env_files=(),
 
 
 def end_local(run: dict, env: Mapping[str, str] = os.environ) -> None:
-    """SIGTERM a background local run and wait (up to LOCAL_START_S) until it is gone: it
+    """SIGTERM a background local run and wait (up to LOCAL_STOP_S) until it is gone: it
     drains what is left, writes the run bundle (<run_dir>/run.json) and exits (docs/local.md)."""
     with contextlib.suppress(ProcessLookupError):
         os.kill(run["pid"], signal.SIGTERM)
-    end = time.monotonic() + LOCAL_START_S
-    while local_run(env) is not None and time.monotonic() < end:
+    end = time.monotonic() + LOCAL_STOP_S
+    while (current := local_run(env)) is not None and current.get("pid") == run["pid"]:
+        if time.monotonic() >= end:
+            raise SpecError([(f"local run shutdown is still in progress after {LOCAL_STOP_S:g} s; "
+                              f"check {run['run_dir']}")])
         _sleep(0.2)
 
 
@@ -853,7 +884,8 @@ def _up_hf(api: Client, spec: SwarmSpec, vals: Mapping[str, str], say) -> dict:
             job = hf.run_job(**jd.run_job_args(
                 wheel_url=wheel, group=group, namespace=ns, flavor="cpu-upgrade", timeout="48h",
                 state_url=vals.get("LEGION_STATE_URL") or jd.default_state_url(wheel, group),
-                job_labels=vals.get("JOB_LABELS", ""), secrets=secrets)).id
+                job_labels=vals.get("JOB_LABELS", ""), secrets=secrets,
+                public_status=vals.get("LEGION_PUBLIC_STATUS") == "1")).id
             say(f"started controller job {job} (group {group})")
     except SystemExit as e:  # collect_secrets: a missing LEGION_TOKEN or HF_TOKEN
         raise SpecError([str(e)]) from None

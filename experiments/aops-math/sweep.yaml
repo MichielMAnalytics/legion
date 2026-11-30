@@ -1,0 +1,108 @@
+# Team size N in {1, 2, 4, 8} on 12 numeric AoPS problems, on Slurm with a shared vLLM endpoint.
+# How to run and score it: README.md, "Team-size sweep".
+spec: spec.yaml
+max_runs: 6
+max_agents: 24
+infrastructure_retries: 1
+run_timeout: 2h       # from submission: Slurm queueing and startup, 25m, the last turn and the final round
+overrides:
+  compute:
+    kind: slurm
+    partition: ${SLURM_PARTITION}
+  bucket_id: ${BUCKET_ID}
+  model: ${MODEL:-Qwen/Qwen3.5-9B}
+  inference:
+    urls:
+      - ${VLLM_URL}
+    api_key_env: ${INFERENCE_KEY_ENV:-}       # empty: no key (vLLM); HF_INFERENCE_TOKEN for the HF router
+    context_window: ${CONTEXT_WINDOW:-262144} # Qwen3.5-9B's; only used when the server reports none
+  task:
+    revision: 46ab5e618aff64fd5e148297a785e1a3bb1bfc84   # Harbor-only tasks, grading/score.py
+  loop:
+    while:
+      until: 25m
+      until_from: first_turn     # a team queued on Slurm keeps its 25 minutes
+      quiet: 90s                 # a team that stopped talking ends early
+      agent_output_tokens: 32768 # the same budget for every agent, at every N
+matrix:
+  # The first 8 "sometimes" and 4 "hard" integer problems of subsets/numeric_tasks.jsonl at the
+  # pinned revision (file order): every N solves the same problems, graded exactly (no judge).
+  problem:
+    0449505ca1df8892:
+      task:
+        selector: math-0449505ca1df8892
+    047764a79a24a2c6:
+      task:
+        selector: math-047764a79a24a2c6
+    078d166162d6e29e:
+      task:
+        selector: math-078d166162d6e29e
+    09e1f86ee82b46fc:
+      task:
+        selector: math-09e1f86ee82b46fc
+    0a0a3441f0618813:
+      task:
+        selector: math-0a0a3441f0618813
+    0d84273053e5722f:
+      task:
+        selector: math-0d84273053e5722f
+    115db29dc4219aea:
+      task:
+        selector: math-115db29dc4219aea
+    129e33c636b50577:
+      task:
+        selector: math-129e33c636b50577
+    008d3c8967c2778b:
+      task:
+        selector: math-008d3c8967c2778b
+    09553135b39563f9:
+      task:
+        selector: math-09553135b39563f9
+    0b890eda4ea1ac49:
+      task:
+        selector: math-0b890eda4ea1ac49
+    182aed76e34cc226:
+      task:
+        selector: math-182aed76e34cc226
+  team:
+    # One agent alone, as the dataset card's independent agents: the team's loop and budget, with
+    # no board and no team.md. Nothing wakes it, so it has its first round, then the final one.
+    n1:
+      agents:
+        count: 1
+      workers:
+        agents_per_worker: 1
+      compute:
+        cpus: 2
+        mem: 3800M
+      team_file: null
+      tools: null
+      resources:
+        message_board: null
+      loop:
+        on: []          # no board events without a board
+        notices: null
+    n2:
+      agents:
+        count: 2
+      workers:
+        agents_per_worker: 2
+      compute:
+        cpus: 2
+        mem: 3800M
+    n4:
+      agents:
+        count: 4
+      workers:
+        agents_per_worker: 4
+      compute:
+        cpus: 4
+        mem: 7G
+    n8:
+      agents:
+        count: 8
+      workers:
+        agents_per_worker: 8
+      compute:
+        cpus: 8
+        mem: 14G

@@ -4,7 +4,16 @@ import asyncio
 import importlib.util
 import re
 
+from .config import SANDBOXES
 from .results import safe_error
+
+
+def for_backend(options, backend):
+    """The run's `resources:` options for agents on `backend`: a sandbox has no socket to mount,
+    so its agents call the board over http (and a private Space is refused at start)."""
+    if backend not in SANDBOXES or "message_board" not in options:
+        return options
+    return {**options, "message_board": {**(options["message_board"] or {}), "transport": "http"}}
 
 
 def load_module(path):

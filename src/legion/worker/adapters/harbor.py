@@ -1,26 +1,29 @@
 """Harness `harbor`: each agent is one long-lived Harbor Trial on the upstream Harbor task path
-(legion.harbor), in which LegionPi (legion.harbor.agent) runs one `pi` turn per prompt.
+(legion.harbor), in which legion's turn server (legion.harbor.agent: Pi, Codex or Claude Code, the type's
+`harness`) runs one harness call per prompt.
 
 The Trial is built as the upstream launcher builds it (build_trial_config, the resource bind,
-Trial.create, attach_pi_setup, attach_tool_setup) with LegionPi as the agent, and `trial.run()` runs in the
+Trial.create, attach_pi_setup, attach_tool_setup) with the turn server as the agent, and `trial.run()` runs in the
 background for as long as the agent lives here:
 - `start` reuses the Trial when it is up; otherwise it starts one, putting back the saved
   sessions when there are any (none for a session to resume: ResumeError), and waits until
-  Pi is installed.
+  the harness is installed.
 - `send` queues the prompt for the next turn (prompts sent during a turn join the next one);
   a Trial that ended on its own (limits.trial_hours) is replaced by a new one for it.
 - `stop` kills a turn in flight and ends the burst's event stream; the Trial stays up. When
   /logs/agent is not mounted (hf-sandbox), it also downloads the sessions for the next push.
-- `close` ends the Trial: LegionPi returns, Harbor runs the verifier and stops the environment;
+- `close` ends the Trial: the turn server returns, Harbor runs the verifier and stops the environment;
   `close(0)` cancels it unverified, and a Trial still starting is cancelled.
 On docker and podman each Trial gets its own network, as the upstream launch gives each
 participant one (TrialNetworks), removed when the next Trial starts or at `close`.
 A Trial that fails (an idle probe, 3 failed turns in a row, a crash) is reported as `error`
 and `exited`, after a failed turn for any prompt queued for it; the next prompt starts a new
-one. When its first turn on restored sessions failed, the next `start` of that session raises
+one. During a turn (LegionPi probes between turns) the sandbox is pinged every
+HEARTBEAT_INTERVAL; after DEAD_AFTER without an answer the Trial ends in the same way. When
+its first turn on restored sessions failed, the next `start` of that session raises
 ResumeError (the runtime then starts a fresh session).
 
-The session files live in `home/sessions` (LegionPi copies them there after each turn and the
+The session files live in `home/sessions` (the turn server copies them there after each turn and the
 adapter again when a Trial ends), where BucketSync pushes and restores them. Files in the
 container do not survive a new Trial.
 """
@@ -32,15 +35,17 @@ import json
 import logging
 import math
 import os
+import random
 import shlex
 import shutil
+import time
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from legion.models import TypeSpec, parse_duration
+from legion.models import DEAD_AFTER, HEARTBEAT_INTERVAL, TypeSpec, parse_duration
 from legion.secrets_file import exposed
 from legion.worker.adapters.base import AdapterEvent, EventQueue, ResumeError
 from legion.worker.harbor import TRIAL_RESULTS, keep_results, results_dir
@@ -51,6 +56,9 @@ CHECK_START = "\nLEGION_CHECK_START\n"
 CHECK_END = "\nLEGION_CHECK_END\n"
 
 CANCEL_WAIT = 60.0  # s close() waits for a cancelled Trial's environment to stop
+# The sandbox heartbeat mirrors the worker's: a ping every HEARTBEAT_INTERVAL, the Trial ended
+# after DEAD_AFTER without an answer. Harbor's E2B exec has no timeout of its own: bound each ping.
+PING, PING_TIMEOUT, LOST_AFTER = HEARTBEAT_INTERVAL.total_seconds(), 10, DEAD_AFTER.total_seconds()
 
 
 class HarborAdapter:
@@ -71,6 +79,8 @@ class HarborAdapter:
         self._success: dict[str, Any] | None = None
         self._success_error: str | None = None
         self._success_watcher: asyncio.Task | None = None
+        self._pinger: asyncio.Task | None = None  # the latest Trial's sandbox heartbeat
+        self._last_seen: datetime | None = None  # its sandbox's last answer
         self.result: Any = None  # the last ended Trial's TrialResult
         self._run: asyncio.Task | None = None
         self._starting: asyncio.Task | None = None  # a Trial started by send() or a rollover
@@ -85,9 +95,9 @@ class HarborAdapter:
         self._network_id = uuid.uuid4().hex[:8]  # names and labels this adapter's networks
 
     def session_files(self, session_id: str | None) -> list[Path]:
-        """Every Pi session file of the agent: one Pi session dir per agent, and `--continue`
-        takes up the newest."""
-        return sorted((self.home / "sessions").glob("*.jsonl"))
+        """Every session file of the agent, at its path under the harness's session dir: one
+        session dir per agent, and the harness's resume takes up the newest."""
+        return sorted((self.home / "sessions").rglob("*.jsonl"))
 
     def artifact_files(self) -> list[Path]:
         return [p for p in (self.home / "results").rglob("*") if p.is_file() and not p.is_symlink()]
@@ -121,7 +131,8 @@ class HarborAdapter:
         """The heartbeat's `trial`: the agent's latest Trial here, if any."""
         if self.trial is None:
             return None
-        status = {"id": self.trial.config.trial_name, "attempt": self.attempt, "alive": self.alive()}
+        status = {"id": self.trial.config.trial_name, "attempt": self.attempt, "alive": self.alive(),
+                  "last_seen": self._last_seen.isoformat() if self._last_seen else None}
         if self.spec.harbor.config.get("success_check"):
             status.update(success=self._success, success_check_error=self._success_error)
         return status
@@ -135,7 +146,7 @@ class HarborAdapter:
         files = self.session_files(session_id)
         try:
             if session_id and not files:
-                raise ResumeError(f"no Pi session files under {self.home / 'sessions'}")
+                raise ResumeError(f"no session files under {self.home / 'sessions'}")
             if session_id and self._resume_failed:
                 why, self._resume_failed = self._resume_failed, None
                 raise ResumeError(why)
@@ -175,16 +186,17 @@ class HarborAdapter:
         self._exit()
 
     async def close(self, timeout: float | None = None) -> Any:
-        """End the Trial: LegionPi returns, Harbor runs the verifier and stops the environment;
+        """End the Trial: the turn server returns, Harbor runs the verifier and stops the environment;
         returns its TrialResult (None if none). After `timeout` s (0: at once; None: no limit),
         or when this call is cancelled, the Trial is cancelled instead: Harbor stops the
         environment unverified, waited for up to CANCEL_WAIT s (a further cancel stops the
         wait). A Trial still starting is cancelled at once, and no Trial starts after a close
         (the worker never reuses a closed adapter)."""
         self._closes += 1
-        if self._success_watcher is not None:
-            self._success_watcher.cancel()
-            await asyncio.gather(self._success_watcher, return_exceptions=True)
+        for task in (self._success_watcher, self._pinger):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         starting = self._starting
         if starting is not None and not starting.done():
             starting.cancel()
@@ -205,7 +217,7 @@ class HarborAdapter:
                 finally:
                     self._closing = False
                     self._prompts = asyncio.Queue()
-        if run is not None and run.done() and self.spec.harbor.config.get("success_check"):
+        if run is not None and run.done():
             try:
                 await asyncio.to_thread(self._keep_result)
             except Exception as exc:  # noqa: BLE001 - cleanup must still stop the environment
@@ -271,7 +283,8 @@ class HarborAdapter:
         roster = h.roster if self.agent in h.roster else {**h.roster, self.agent: h.role}
         return build_agent_instructions(
             self.agent, roster, {"tools": h.tools.get("tools", {})}, h.team, h.role_text,
-            run_id=os.environ.get("SWARM"))  # as the upstream launcher: the run (swarm) a board spans
+            # as the upstream launcher: the run (swarm) a board spans, for agents sharing resources
+            run_id=os.environ.get("SWARM") if h.resources else None)
 
     def _endpoint(self, channel: Any, base_url: str) -> None:
         """The Trial's endpoint (`base_url`, as build_trial_config picked it) into its channel,
@@ -283,13 +296,13 @@ class HarborAdapter:
         channel.headers = r.headers
 
     async def _new_trial(self, restore: bool) -> None:
-        """Create the agent's next Trial, run it in the background and wait until LegionPi
+        """Create the agent's next Trial, run it in the background and wait until its turn server
         is ready. ResumeError: the sessions could not be put back."""
         from harbor.models.task.id import GitTaskId
 
         from legion.harbor import launch
         from legion.harbor.agent import Channel
-        from legion.harbor.config import E2B_SETUP_S, SANDBOXES, inference_key
+        from legion.harbor.config import E2B_SETUP_S, HARNESSES, SANDBOXES, inference_key
         from legion.harbor.envs import ENVIRONMENTS
         from legion.harbor.sources import ResolvedTask
         from legion.harbor.spec import Spec
@@ -324,22 +337,23 @@ class HarborAdapter:
         inference = self.spec.resolved_model.inference  # the type spec's, not the config's
         swarm = os.environ.get("SWARM")  # the worker's run: with the agent's name, its server
         with exposed():  # the inference key from os.environ; a Slurm worker has a file
+            key = inference_key(inference)
             tc = launch.build_trial_config(config, task, self.root, self.agent,
-                                           self._instructions(), inference_key(inference),
+                                           self._instructions(), key,
                                            inference=inference, run=swarm or "")
         # Harbor's compose project is `<trial_name>__env` and its start runs `compose down` on
         # it: the swarm (the worker's SWARM) keeps another run's <agent>-t1 on this host
         # alive; a worker relaunched in this run reuses, and so cleans up, its own names.
         # shortcut: two runs of one swarm name on one host still share names; add a run id then
         tc.trial_name = f"{swarm + '-' if swarm else ''}{self.agent}-t{self.attempt}"
-        tc.agent.name, tc.agent.import_path = None, "legion.harbor.agent:LegionPi"
-        # LegionPi serves turns for trial_hours; its last turn may take a turn_timeout more
+        tc.agent.name, tc.agent.import_path = None, HARNESSES[config.harness].agent
+        # the turn server serves turns for trial_hours; its last turn may take a turn_timeout more
         tc.agent.override_timeout_sec = (
             trial_seconds + parse_duration(self.spec.turn_timeout).total_seconds())
         if config.environment.backend == "hf-sandbox":
             # job_timeout is the sandbox's idle timeout, and a running command is no activity:
             # the upstream launcher's outlasts its one Pi command (the run) by 60 s, legion's one
-            # turn (LegionPi probes between turns). Billed to the spec's namespace (unset: the token's owner).
+            # turn (the turn server probes between turns). Billed to the spec's namespace (unset: the token's owner).
             tc.environment.kwargs.update(
                 job_timeout=math.ceil(parse_duration(self.spec.turn_timeout).total_seconds()) + 60,
                 namespace=config.namespace or None)
@@ -348,12 +362,16 @@ class HarborAdapter:
                 math.ceil(tc.agent.override_timeout_sec) + E2B_SETUP_S)
         # legion's subclasses: no secret in an argv (docker, podman); hf-sandbox's namespace
         tc.environment.import_path = ENVIRONMENTS[config.environment.backend]
+        gateway = self.resources.providers.get("gateway") if self.resources is not None else None
         if self.resources is not None:
             await self.resources.add([self.agent])  # joins here (again: after a move)
             if self._closes:  # a close during the add removed the agent before it was added
                 await self.resources.remove([self.agent])
                 raise RuntimeError("agent closed")
             bound = self.resources.bind(self.agent, tc)
+            if gateway is not None:  # the inference key stays on this worker
+                gateway.route(self.agent, tc.agent, key, self.spec.resolved_model.headers)
+                launch.behind_gateway(tc.agent, config.harness)
             if tc.environment.mounts and config.environment.backend in SANDBOXES:
                 raise RuntimeError(f"{config.environment.backend} has no mounts: use the "
                                    "resources' http transport")
@@ -380,12 +398,18 @@ class HarborAdapter:
             if self._closes:  # closed while this Trial was being created
                 await self._drop_network(networks)  # a close may have taken self._network
                 raise RuntimeError("agent closed")
-            launch.attach_pi_setup(trial, inference)
+            if config.success_check and not trial.agent_environment.capabilities.docker_compose:
+                await self._drop_network(networks)
+                raise RuntimeError(f"success_check runs in a task sidecar, and backend "
+                                   f"{config.environment.backend} cannot run sidecar services")
+            if config.harness == "pi":
+                launch.attach_pi_setup(trial, inference)
             if self.bundle is not None:
                 launch.attach_tool_setup(trial, self.bundle)
             channel = Channel(emit=self._emit, prompts=self._prompts, home=self.home,
                               model=self.spec.harness_model, trial_seconds=trial_seconds,
-                              max_turns=config.limits.agent_max_turns, restore=restore)
+                              max_turns=config.limits.agent_max_turns, restore=restore,
+                              metered=gateway is not None)
             self._endpoint(channel, tc.agent.base_url)
             trial.agent.channel = channel
             self.trial = trial
@@ -401,6 +425,9 @@ class HarborAdapter:
             raise
         finally:
             ready.cancel()
+        if channel.ready.is_set():
+            self._last_seen = datetime.now(UTC)  # it just ran LegionPi's setup
+            self._pinger = asyncio.create_task(self._heartbeat(trial, run))
         if channel.ready.is_set() and config.success_check is not None:
             self._success = None
             self._success_error = None
@@ -452,6 +479,35 @@ class HarborAdapter:
                 self._success_error = error
             await asyncio.sleep(30)
 
+    async def _heartbeat(self, trial: Any, run: asyncio.Task) -> None:
+        """Ping the Trial's sandbox during turns (jittered, so a worker's pings do not burst);
+        after LOST_AFTER without an answer, cancel the Trial: `_ended` reports it, and the next
+        prompt starts a new one. Between turns LegionPi probes it, and after its run() Harbor
+        stops it for the verifier."""
+        seen = time.monotonic()
+        while True:
+            await asyncio.sleep(PING * random.uniform(0.8, 1.2))
+            if trial is not self.trial or run.done():
+                return
+            if not trial.agent.busy:
+                seen = time.monotonic()
+                continue
+            try:
+                async with asyncio.timeout(PING_TIMEOUT):
+                    result = await trial.agent_environment.exec("true", timeout_sec=PING_TIMEOUT)
+                if result.return_code == 0:
+                    seen, self._last_seen = time.monotonic(), datetime.now(UTC)
+                    continue
+            except Exception:  # noqa: BLE001, S110 - a missed ping; LOST_AFTER decides
+                pass
+            if time.monotonic() - seen >= LOST_AFTER and not run.done() and not self._closing:
+                trial.agent.why = f"sandbox not answering for {LOST_AFTER:.0f} s"
+                log.warning("%s: Trial %s: %s", self.agent, trial.config.trial_name, trial.agent.why)
+                run.cancel()  # a turn in flight ends with it (`exited`: the runtime interrupts it)
+                await asyncio.wait({run}, timeout=CANCEL_WAIT)
+                run.cancel()  # Harbor's output recovery may hang on it too; its stop is shielded
+                return
+
     async def _drop_network(self, networks: Any) -> None:
         """Remove a Trial's network once its environment has stopped."""
         if networks is None:
@@ -476,6 +532,9 @@ class HarborAdapter:
         (now, or at the next burst). Its results go to the results dir too, when there is
         one (legion.worker.harbor)."""
         self.result = _result(task)
+        if self.resources is not None and (gw := self.resources.providers.get("gateway")):
+            agent = trial.config.agent
+            gw.end(agent.env.get(agent.model_api_key_name))  # its gateway token (gateway.route)
         if (results := results_dir()) is not None:
             name = trial.config.trial_name
             keep_results(trial.config.trials_dir / name, results / self.agent / "trials" / name,
@@ -484,7 +543,7 @@ class HarborAdapter:
             self._verify_success(self.result)
         if trial is not self.trial or not trial.agent.channel.ready.is_set():
             return  # superseded, or never ready: whoever started it reports that
-        try:  # unmounted (hf-sandbox): Harbor's download at the end beats LegionPi's last one
+        try:  # unmounted (hf-sandbox): Harbor's download at the end beats the turn server's last one
             trial.agent.keep_sessions()
         except OSError as e:
             log.warning("%s: sessions of Trial %s not kept: %s", self.agent,
@@ -505,9 +564,9 @@ def _result(task: asyncio.Task) -> Any:
 
 
 def _why(trial: Any, task: asyncio.Task) -> str:
-    """Why a Trial's run() ended: LegionPi's reason, else Harbor's error."""
-    if task.cancelled():
-        return "cancelled"
+    """Why a Trial's run() ended: the turn server's reason, else Harbor's error."""
+    if task.cancelled():  # the heartbeat says why when it cancelled the Trial
+        return getattr(trial.agent, "why", None) or "cancelled"
     if task.exception() is not None:
         return f"{type(task.exception()).__name__}: {task.exception()}"
     info = task.result().exception_info

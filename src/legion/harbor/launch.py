@@ -1,4 +1,9 @@
-"""Experiment resources around ordinary concurrent Harbor trials."""
+"""Experiment resources around ordinary concurrent Harbor trials.
+
+`run_experiment` is a one-shot, in-process path used by tests and embedded callers. It has no
+CLI entry point: `legion launch` always creates the swarm through a controller, whose workers
+run each agent's Trial.
+"""
 
 import asyncio
 import importlib.metadata
@@ -19,12 +24,14 @@ from harbor.models.trial.config import (
 from harbor.trial.trial import Trial
 
 from legion.models import NO_KEY_ENV, loopback_url
+from legion.world.protocol import TOKEN_HEADER
 
-from .config import PI_VERSION, SANDBOXES, Config
+from .config import HARNESSES, PI_VERSION, SANDBOXES, Config, api_format, reasoning_effort
+from .envs import ENVIRONMENTS
 from .harnesses.pi import attach_pi_setup, terminal_pi_error
 from .instructions import build_agent_instructions
 from .networking import TrialNetworks
-from .resources import Resources
+from .resources import Resources, for_backend
 from .results import now, safe_error, write_json
 from .sources import download_task, resolve_task
 from .tools.bundle import build_tool_bundle
@@ -32,6 +39,8 @@ from .tools.setup import TOOLS_MANIFEST, attach_tool_setup
 
 
 def environment_config(config):
+    """The Trial's environment. Podman's is legion's (`ENVIRONMENTS`), so a standalone Trial
+    too sends podman-compose `-T`, not Harbor's `--no-TTY`; the others are Harbor's own."""
     backend = config.environment.backend
     if backend == "hf-sandbox":
         # The sandbox's idle timeout doesn't count a running foreground command as
@@ -54,7 +63,8 @@ def environment_config(config):
         )
     # Podman Compose force-removes shared images with `down --rmi local`.
     # delete=False still removes trial containers; job cleanup owns images.
-    return EnvironmentConfig(type=backend, delete=backend != "podman")
+    return EnvironmentConfig(type=backend, delete=backend != "podman",
+                             import_path=ENVIRONMENTS[backend] if backend == "podman" else None)
 
 
 # Where a podman container reaches the machine it runs on: podman puts the name in every
@@ -81,10 +91,16 @@ def build_trial_config(
     inference = inference or config.inference
     run = run_dir.name if run is None else run
     backend = config.environment.backend
-    key_name = inference.key_env or NO_KEY_ENV
-    agent_kwargs = {"version": PI_VERSION, "max_turns": config.limits.agent_max_turns}
-    if inference.reasoning_effort is not None:
-        agent_kwargs["reasoning_effort"] = inference.reasoning_effort
+    harness = HARNESSES[config.harness]
+    # the agent gets only its role's key, under its harness's own name (Pi: the configured one)
+    key_name = harness.key or inference.key_env or NO_KEY_ENV
+    pi = config.harness == "pi"
+    url = agent_url(inference.endpoint_for(run, name), backend)
+    agent_kwargs = {"version": PI_VERSION} if pi else {}
+    if config.harness != "codex":  # Codex has no turn limit
+        agent_kwargs["max_turns"] = config.limits.agent_max_turns
+    if (effort := reasoning_effort(config.harness, inference)) is not None:
+        agent_kwargs["reasoning_effort"] = effort
     return TrialConfig(
         task=(
             TaskConfig(path=resolved.local_path)
@@ -97,15 +113,16 @@ def build_trial_config(
         trial_name=f"{run_dir.name}-{name}",
         trials_dir=run_dir / "trials",
         agent=AgentConfig(
-            name="pi",
+            name=config.harness,
             override_timeout_sec=config.limits.agent_timeout_seconds,
             # the id as the servers take it (`<model>:<provider>` on the router), unparsed
             model_name=inference.request_model(config.model),
             skip_model_parsing=True,
-            base_url=agent_url(inference.endpoint_for(run, name), backend),
+            base_url=url,  # always explicit, so no *_BASE_URL in the worker's env moves it
             model_api_key_name=key_name,
-            model_api_format="openai_chat_completions",
+            model_api_format=api_format(config.harness, inference),
             env={
+                **harness.mask,
                 key_name: api_key,
                 "LEGION_TOOLS_MANIFEST": TOOLS_MANIFEST,
             },
@@ -117,6 +134,19 @@ def build_trial_config(
         environment=environment_config(config),
         extra_instructions=[agent_instructions],
     )
+
+
+def behind_gateway(agent, harness):
+    """The Trial's `agent` after resources.gateway took its route (its key variable now holds the
+    gateway token): the harness also sends the token as TOKEN_HEADER, since the HF Jobs proxy
+    drops `Authorization`. Pi: in its models.json (legion.harbor.agent)."""
+    key = agent.model_api_key_name
+    if harness == "claude-code":
+        agent.env["ANTHROPIC_CUSTOM_HEADERS"] = f"{TOKEN_HEADER}: {agent.env[key]}"
+    elif harness == "codex":  # a provider entry of Codex's own config; Harbor adds its base_url
+        agent.kwargs["config"] = {"model_provider": "legion", "model_providers": {"legion": {
+            "name": "legion", "env_key": key, "wire_api": "responses",
+            "env_http_headers": {TOKEN_HEADER: key}}}}
 
 
 async def run_experiment(config: Config):
@@ -144,7 +174,8 @@ async def run_experiment(config: Config):
 
 async def _run_experiment(config: Config):
     api_key = config.api_key()
-    config.check_model_connection(api_key)
+    if config.harness == "pi":  # Harbor checks the other harnesses' connections at Trial start
+        config.check_model_connection(api_key)
     instructions = (
         config.team_file.read_text(encoding="utf-8")
         if config.team_file is not None
@@ -174,7 +205,7 @@ async def _run_experiment(config: Config):
     secrets = [api_key]
     resources = Resources(
         config.resources_dir,
-        config.resources,
+        for_backend(config.resources, config.environment.backend),
         run_dir=run_dir,
         agents=names,
         secrets=secrets,
@@ -223,7 +254,8 @@ async def _run_experiment(config: Config):
         result = None
         try:
             trial = await Trial.create(trial_config)
-            attach_pi_setup(trial, config.inference)
+            if config.harness == "pi":
+                attach_pi_setup(trial, config.inference)
             if config.tools:
                 attach_tool_setup(trial, bundle)
             result = await trial.run()
@@ -281,7 +313,7 @@ async def _run_experiment(config: Config):
                     "error", "Verification did not produce a reward"
                 )
             if record["status"] == "completed":
-                pi_error = terminal_pi_error(
+                pi_error = config.harness == "pi" and terminal_pi_error(
                     run_dir / "trials" / trial_config.trial_name / "agent" / "pi.txt",
                     max_turns=config.limits.agent_max_turns,
                 )

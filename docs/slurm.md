@@ -22,7 +22,8 @@ legion init $PWD/runs/demo --from my-experiment --profile my-cluster.env --secre
 #   slurm/              a copy of scripts/slurm: the job scripts `legion launch` submits
 #   cluster.env         a copy of the cluster profile (below)
 #   run.env (mode 600)  every ${VAR} the spec reads (commented: the spec's default),
-#                       the secrets it names, per-run LEGION_TOKEN and LEGION_WORLD_TOKEN
+#                       the secrets it names, per-run LEGION_TOKEN and LEGION_WORLD_TOKEN,
+#                       and LEGION_WORLD_ADMIN_TOKEN for a `url` world it starts (`command`)
 $EDITOR runs/demo/run.env              # fill what the checks report; rerun `legion init runs/demo`
 export LEGION_RUN_DIR=$PWD/runs/demo     # or `legion --run runs/demo ...` on each command
 legion launch runs/demo/experiment      # sbatch the world and the controller, wait, create
@@ -30,6 +31,8 @@ legion status demo
 legion stop demo --release              # drain, checkpoint, stop the world, cancel both jobs
 legion launch runs/demo/experiment      # the jobs again: the controller restores, the swarm resumes
 ```
+
+For a fixed matrix of pinned Harbor runs, use [`legion sweep`](sweeps.md).
 
 The jobs are named `legion-world-<run>` and `legion-ctl-<run>` (one of each per run:
 `--dependency=singleton`); `legion launch` submits one only when no job of that name is pending
@@ -98,6 +101,7 @@ REPO=/shared/legion/repo                 # optional: a legion checkout, mounted 
 SECRETS_FILE=/shared/legion/secrets.env  # optional, mode 600, sourced by every job before run.env
 CONTAINER_IMAGE=/shared/legion/images/worker.sqsh   # optional: Enroot/Pyxis image for the workers
 CONTAINER_MOUNTS=/shared/uv/python       # comma-separated, read-only at the same path, besides VENV, REPO and the run's slurm/
+CONTAINERS_REGISTRIES_CONF=/shared/legion/registries.conf  # optional: podman's registries for harbor workers; unset: the run's slurm/registries.conf (Docker Hub via mirror.gcr.io)
 ```
 
 Who reads what: the specs read `SLURM_PARTITION`, `WORKER_CPUS`, `WORKER_MEM`. The controller
@@ -247,6 +251,11 @@ ends, in `results/<swarm>/<agent>/trials/<trial>/`, and the resources' exports (
 `board.jsonl` and `channels.json`) as the worker exits, in `results/<swarm>/<worker id>/resources/`.
 A Trial is verified when its worker drains (`legion stop --release`, or the end of its lifetime):
 stop a run that way before reading its rewards.
+Each worker launch also leaves a record in `results/<swarm>/_workers/<worker id>/`. Read
+the run with `legion.results.load(RUN_DIR)` or `legion results RUN_DIR`
+([run results](results.md)): it gives each Trial's and agent's outcome and reward, and reports
+an agent whose worker was preempted or relaunched as such, since a relaunch can overwrite its
+Trial files ([#121](https://github.com/huggingface/legion/issues/121)).
 
 ## Job states
 
@@ -315,8 +324,8 @@ The ladder acts on the whole worker. For Harbor agents that means: no single Tri
 and restarted for memory (the worker cannot tell which one grows: a Trial's agent runs in its
 own container, so its memory is not in the worker's process tree). Relief is a drain or a
 preemption of the whole worker; every agent's Trial stops, its Pi sessions go to the bucket and
-the agents resume on the relaunched worker. On docker and podman a Trial's container memory
-counts against the worker's job only when the engine puts its containers inside the job's
+the agents resume on the relaunched worker. On podman a Trial's container memory
+counts against the worker's job only when podman puts its containers inside the job's
 cgroup; on hf-sandbox it does not count at all. `worker_lifetime` stays the
 backstop.
 
@@ -361,7 +370,7 @@ the agent's env (its inference key, resource tokens) and sensitive-looking names
 `*_API_KEY`, `*SECRET*`, `*PASSWORD*`) by name only. A task's `[verifier.env]` value taken from
 a secret must have such a name, or it stays on the command line.
 The pinned task is trusted with the host's container engine: its compose file and its
-`[environment.env]` reach podman (or docker) as written, and legion only keeps secret values out
+`[environment.env]` reach podman as written, and legion only keeps secret values out
 of `ps`. Run a task you do not trust on `hf-sandbox`.
 
 A private task repo is pinned on the operator's machine too (`legion init` and `legion launch` run

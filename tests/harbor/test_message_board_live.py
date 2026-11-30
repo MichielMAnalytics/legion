@@ -149,10 +149,10 @@ async def test_a_space_board_through_restart_relaunch_and_outage(
         "token_header": "X-Msgboard-Token",
     }
     space_id = new_space("board")
-    options = {"space_id": space_id, "private": True}
+    options = {"space_id": space_id, "private": False}  # agents never get a Hub token
     agents = ["agent-001", "agent-002"]
     with sanitized(secrets, capfd):
-        # Run 1 deploys a new private board.
+        # Run 1 deploys a new public board (its bucket is private).
         first = board.Resource(
             options, state_dir=tmp_path / "run-1", agents=agents, secrets=secrets
         )
@@ -164,18 +164,12 @@ async def test_a_space_board_through_restart_relaunch_and_outage(
         assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
         url, space = first.metadata["url"], first.metadata["space"]
         assert space["id"] == space_id and space["bucket"] == f"{space_id}-bucket"
-        assert space["created"] and space["private"] and space["admin_invite_created"]
-        assert api.space_info(space_id).private
+        assert space["created"] and not space["private"] and space["admin_invite_created"]
+        assert not api.space_info(space_id).private
         assert api.bucket_info(space["bucket"]).private
         bindings = {name: first.bind(name) for name in agents}
-        gets_hf_token = (
-            bindings["agent-001"]["env"].get("MSGBOARD_HF_TOKEN") == hf_token
-        )
-        assert gets_hf_token
+        assert not [b for b in bindings.values() if hf_token in json.dumps(b)]
         assert bindings["agent-001"]["allowed_hosts"] == [url.removeprefix("https://")]
-        # Without the HF token, the Space's gate refuses even a valid board token.
-        status = refusal(url, bindings["agent-001"]["env"]["MSGBOARD_TOKEN"])
-        assert status in (401, 404)
         as_agent(monkeypatch, first, "agent-001")
         posted = ["hello from agent-001"]
         board_tools.post(posted[0])

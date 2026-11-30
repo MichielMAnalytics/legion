@@ -34,7 +34,7 @@ from legion.controller.inference import InferenceError
 from legion.controller.inference import check as inference_check
 from legion.controller.loop import LoopEngine, loop_status, swarm_stream
 from legion.controller.preflight import run_preflight
-from legion.controller.reconcile import agent_state, record_heartbeat, worker_state
+from legion.controller.reconcile import agent_state, harbor_roster, record_heartbeat, worker_state
 from legion.controller.servers import Servers, drain_grace
 from legion.controller.spawn import (
     Refused,
@@ -356,7 +356,7 @@ def swarm_status(store: Store, spec: SwarmSpec, now: float,
         agents_total=len(agents),
         workers_total=len(workers),
         pending_prompts=sum(pending.values()),
-        cost_usd=round(sum(t.cost_usd for t in types.values()), 6),
+        cost_usd=round(store.swarm_cost(spec.swarm), 6),
         budget_stop=(flags := store.swarm_flags(spec.swarm)).get("budget_stop"),
         held=_held_view(flags.get("holds")),
         released={**(r := flags["released"]), "since": _dt(r["since"]).isoformat(),
@@ -725,8 +725,9 @@ def create_app(
     # Admission overlay (max_working): what the controller learned about an agent's turn since
     # its last heartbeat. agent -> (state, when): "admitted" (handed a prompt to start a turn),
     # "working" (turn_started seen) or "idle" (turn_ended / turn_interrupted / prompt_deferred
-    # seen). A heartbeat that reports the agent replaces it (see `heartbeat_seen`).
+    # seen). Heartbeats reconcile the overlay with worker observations (see `heartbeat_seen`).
     live: dict[str, tuple[str, float]] = {}
+    turn_started_at: dict[str, float] = {}  # worker clock, comparable to heartbeat idle_since
     notifier = Notifier()
     store.listener = lambda kind, key: notifier.notify(f"{kind}:{key}")
     set_token_key(store, token)
@@ -765,12 +766,8 @@ def create_app(
         source, reason, data = data.get("resource"), data.get("kind"), data.get("data")
         if not (isinstance(source, str) and isinstance(reason, str) and isinstance(data, dict)):
             return
-        try:  # `loop.notices`: named in the agent's next round prompt
-            loops.notice(agent, reason, data)
-        except Exception:
-            log.exception("comms notice failed for %s", agent)
-        try:
-            woke = loops.wake(agent, f"{source}.{reason}")
+        try:  # `loop.notices` (named in the agent's next round prompt) and its `on:` wake
+            woke = loops.board(agent, source, reason, data)
             log.debug("comms %s for %s (wake %s): %s", reason, agent, woke, data)
             if on_comms is not None:
                 on_comms(agent, reason, {"agent": agent, **data})
@@ -1509,8 +1506,7 @@ def create_app(
         learned since that heartbeat (`live`): a prompt handed out takes the slot at once (so
         two polls between heartbeats cannot both take the last slot), and a turn_ended /
         turn_interrupted event releases it at once, without waiting for the next heartbeat.
-        Still soft by about one heartbeat: a heartbeat built before the worker saw an event
-        can briefly overrule it (see `heartbeat_seen`)."""
+        A heartbeat captured before an observed turn start cannot release its slot."""
         if not prompts:
             return prompts
         sw = store.get_swarm(w["swarm"])
@@ -1551,6 +1547,7 @@ def create_app(
         state = was[0] if was else None
         for ev in evs:
             if ev.type == "turn_started":
+                turn_started_at[a["name"]] = ev.ts.timestamp()
                 state = "working"
             elif ev.type == "prompt_deferred" or (
                 ev.type in ("turn_ended", "turn_interrupted") and state != "admitted"
@@ -1562,9 +1559,9 @@ def create_app(
         return state == "idle"
 
     def heartbeat_seen(hb: WorkerHeartbeat, now: float) -> bool:
-        """A heartbeat is the source of truth again for the agents it reports, except a
-        fresh admission (< ADMIT_GRACE) it reports idle: that heartbeat was most likely
-        built before the worker received the prompt. True if it released a slot."""
+        """Reconcile heartbeats with later turn observations. A fresh admission gets a grace
+        period, and an observed start remains working until a later idle interval or end event.
+        True if a slot was released."""
         released = False
         for ah in hb.agents:
             seen = live.get(ah.name)
@@ -1572,6 +1569,15 @@ def create_app(
                 continue
             if seen[0] == "admitted" and ah.state != "working" and now - seen[1] < ADMIT_GRACE:
                 continue
+            if seen[0] == "working":
+                # Keep the event evidence even after a working heartbeat: an older idle
+                # payload can still arrive later. Only an idle interval after this start
+                # proves the turn has ended; missing timestamps are not evidence.
+                started = turn_started_at.get(ah.name)
+                if ah.state == "working" or started is None or ah.idle_since is None or (
+                    ah.idle_since.timestamp() <= started
+                ):
+                    continue
             del live[ah.name]
             released |= seen[0] != "idle" and ah.state != "working"
         return released
@@ -1647,14 +1653,16 @@ def create_app(
             raise HTTPException(409, "worker incarnation is not the slot's current job")
         if hb.worker != worker_id:
             raise HTTPException(400, "heartbeat worker does not match the path")
-        if not record_heartbeat(store, worker_id, hb, clock()):
-            raise HTTPException(409, "worker slot has no live job")
+        with loops.ingesting():  # publish the heartbeat and its overlay as one observation
+            if not record_heartbeat(store, worker_id, hb, clock()):
+                raise HTTPException(409, "worker slot has no live job")
+            released = heartbeat_seen(hb, clock().timestamp())
         w = store.get_worker(worker_id)
         sw = store.get_swarm(w["swarm"]) if w else None
         pools = caps(sw["spec"], w["type"]) if sw else []
         if sw is not None:
             loops.task_success(sw["spec"], worker_id, w["incarnation"], hb.agents)
-        if heartbeat_seen(hb, clock().timestamp()) and pools:
+        if released and pools:
             wake_window(w["swarm"], pools)
         if sw is not None and (ets := sw["spec"].types.get(w["type"])) and ets.ephemeral:
             reap_ephemeral(hb)
@@ -1663,6 +1671,9 @@ def create_app(
         ts = spec.types.get(w["type"]) if spec is not None and w is not None else None
         if ts is not None:
             # docs/live.md: a changed type spec (prompts, limits, ...) reaches the worker here; it applies them at each agent's next turn boundary
+            if ts.harbor and not ts.harbor.roster:
+                ts = ts.model_copy(update={"harbor": ts.harbor.model_copy(
+                    update={"roster": harbor_roster(store, spec)})})
             wts = worker_type_spec(ts)  # never `loop.notices` (controller only)
             rev = type_spec_rev(wts)
             if hb.spec_rev != rev:
@@ -1702,10 +1713,12 @@ def create_app(
             for ev in evs:
                 if ev.type == "resource":
                     comms_event(agent, ev)
-            if a is not None and a["worker"] == worker_id:
-                released |= turn_seen(a, evs, now)
+            with loops.ingesting():  # no loop tick between the state and the loop's bookkeeping
+                if a is not None and a["worker"] == worker_id:
+                    released |= turn_seen(a, evs, now)
+                if a is not None:
+                    loops.on_events(a, evs, sw["spec"] if sw and sw["name"] == a["swarm"] else None)
             if a is not None:
-                loops.on_events(a, evs, sw["spec"] if sw and sw["name"] == a["swarm"] else None)
                 try:
                     health.on_events(a, evs, now)
                 except Exception:  # counters never break event ingestion
@@ -1748,5 +1761,15 @@ def add_pause_routes(api: APIRouter, loops: LoopEngine) -> None:
 
     @api.post("/swarms/{swarm}/resume")
     def resume(swarm: str, req: HoldRequest) -> dict:
-        return call(loops.resume, swarm, types=req.types, agents=req.agents, by=req.by,
-                    release=req.release)
+        before = loops.store.swarm_flags(swarm).get("holds") or {}
+        out = call(loops.resume, swarm, types=req.types, agents=req.agents, by=req.by,
+                   release=req.release)
+        # the named holds this call could not lift, and why
+        out["not_lifted"] = {t: "not held" for t in req.types or [] if t not in before.get("types", {})}
+        for n in req.agents or []:
+            a = loops.store.get_agent(n)
+            if a and a["type"] in out["held"]["types"]:
+                out["not_lifted"][n] = "still held by its type"
+            elif n not in before.get("agents", {}):
+                out["not_lifted"][n] = "not held"
+        return out
