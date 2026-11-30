@@ -25,7 +25,7 @@ no other role's key and no Hub token. Settings in the worker's own environment (
 has your shell's) never change that: a Claude or Codex login, `CODEX_API_KEY`, Bedrock mode or
 a `*_BASE_URL` are masked, and the URL is always the role's. Anthropic URLs leave out `/v1`
 ([model endpoints](open-models.md)). Neither provider's model list gives the context window
-legion reads, so set `context_window`.
+legion reads, so set `context_window`. `max_output_tokens` is Pi's alone and refused for these roles.
 
 ```yaml
 model: moonshotai/Kimi-K2.5

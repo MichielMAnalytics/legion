@@ -323,6 +323,16 @@ async def test_apply_pins_the_routers_context_window(store, clock, hf_router, wi
     assert st["status"]["providers"]["inference"]["models"] == {"Qwen/Qwen3.8-27B": window}
 
 
+async def test_apply_refuses_max_output_tokens_beyond_the_served_window(store, clock):
+    """The spec checks `max_output_tokens` against its own `context_window`; the apply against
+    the window the model is served with (here cerebras's 65536)."""
+    async with checked(store, clock, ROUTER_TOOLS) as c:
+        r = await put(c, one({"hf_router": {"provider": "cerebras"}, "max_output_tokens": 65536}))
+    assert r.status_code == 400, r.text
+    assert ("inference.max_output_tokens 65536 does not fit the 65536-token context window: "
+            "keep it at most 61440") in r.json()["detail"]
+
+
 @pytest.mark.parametrize(("hf_router", "model", "needle"), [
     ({}, "Qwen/Qwen9", "the HF router does not list 'Qwen/Qwen9'"),
     ({}, "qwen/qwen3.8-27b", "did you mean 'Qwen/Qwen3.8-27B'?"),

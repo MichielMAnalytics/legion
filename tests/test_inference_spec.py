@@ -47,6 +47,17 @@ def test_an_empty_api_key_env_is_unset(block, key):
     assert inference == Inference(**block)
 
 
+@pytest.mark.parametrize("block, error", [
+    ({"max_output_tokens": 0}, "greater than or equal to 1"),
+    ({"max_output_tokens": 81920, "context_window": 81920},
+     "max_output_tokens 81920 does not fit the 81920-token context window: keep it at most 77824"),
+])
+def test_max_output_tokens_must_leave_room_for_the_input(block, error):
+    with pytest.raises(ValidationError, match=error):
+        Inference(**block)
+    assert Inference(max_output_tokens=77824, context_window=81920).max_output_tokens == 77824
+
+
 @pytest.mark.parametrize("namespace", [" ", "my org", "org\n", "org\r\nX-HF-Bill-To: other",
                                        "org/other", "ümlaut", "_org"])
 def test_both_spec_forms_reject_malformed_namespace(namespace):

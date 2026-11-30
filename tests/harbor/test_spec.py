@@ -208,6 +208,10 @@ def test_spec_checks(tmp_path, edit, error):
     (lambda d: d.update(harness="claude-code", inference={
         "urls": ["https://api.anthropic.com"], "api_key_env": "K", "reasoning_effort": "minimal"}),
      "inference.reasoning_effort: harness claude-code does not take minimal"),
+    # Pi's output cap: refused for another harness rather than ignored
+    (lambda d: d.update(harness="codex", inference={
+        "urls": ["https://api.openai.com/v1"], "api_key_env": "K", "max_output_tokens": 8192}),
+     "inference.max_output_tokens: Pi's maxTokens; harness codex does not take it"),
     # an api_format the harness's Harbor class does not speak
     (lambda d: d.update(harness="claude-code", inference={
         "urls": ["https://api.anthropic.com"], "api_key_env": "K",

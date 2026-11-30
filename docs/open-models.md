@@ -44,6 +44,7 @@ inference:
 inference:
   max_working: 3                   # agents of the swarm in a turn at once on these endpoints
   context_window: 131072           # used only when the servers report none
+  max_output_tokens: 32768         # Pi's maxTokens per model call (default 16384)
   reasoning_effort: low            # Pi's --thinking level
   metrics: true                    # urls only: scrape each server's vLLM /metrics (docs/health.md)
   api_format: openai_chat_completions  # Pi's wire API (default)
@@ -65,6 +66,7 @@ inference:
 | `api_key_env` | The env var that holds the key (never the key itself). Default: `HF_TOKEN` for `hf_router` and `hf_jobs`, none for `urls`. Empty is unset, so `${KEY_ENV:-}` makes it optional. |
 | `max_working` | See [`max_working`](#max_working). |
 | `context_window` | The model's context window in tokens, for servers that do not report one. |
+| `max_output_tokens` | The most tokens Pi asks for per model call (its `maxTokens`). Unset: Pi's default, 16384. Pi harness only ([below](#output-tokens)). |
 | `reasoning_effort` | Pi's `--thinking` level (`off` ... `max`). |
 | `metrics` | `urls` only: scrape each server's vLLM `/metrics` into the health snapshots. |
 | `api_format` | The API Pi speaks to the endpoints: `openai_chat_completions` (the default), `openai_responses` or `anthropic_messages` ([below](#api-format)). |
@@ -432,6 +434,28 @@ tools and the resources; `LEGION_TOKEN` and the workers' `HF_TOKEN` stay in the 
 `inference.reasoning_effort` is Pi's `--thinking` level. Whether a server honours it is up to
 the server; Qwen3 on vLLM turns thinking off through the chat template, not the effort, so set
 such defaults on the server (vLLM can set default chat-template arguments at startup).
+
+## Output tokens
+
+Pi caps each model call at `maxTokens` output tokens, 16384 unless `inference.max_output_tokens`
+sets it. A thinking model can spend that much on reasoning alone, and the reply is cut off at
+the cap. Set it for such models, in the run's block or a role's or type's own:
+
+```yaml
+model: Qwen/Qwen3.6-27B
+inference:
+  api_key_env: HF_INFERENCE_TOKEN
+  context_window: 262144
+  max_output_tokens: 81920
+```
+
+It must leave 4096 tokens of the context window for the input: the spec checks it against its
+own `context_window`, the apply against the window the model is served with (pinned as above),
+and refuses a value that does not fit. Pi also lowers each request to the room the conversation
+leaves. Only Pi takes it: a Codex or Claude Code role that sets it is refused at launch.
+Preflight keeps its small probe (1024 tokens), so it does not check that a provider accepts the
+larger value. `loop.while.agent_output_tokens` is checked between loop prompts, so one turn can
+go past it by up to `max_output_tokens` per model call.
 
 ## Cost
 

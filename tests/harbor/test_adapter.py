@@ -503,6 +503,18 @@ async def test_pi_gets_the_router_provider_bill_to_and_context_window(fakes, tmp
     await a.close()
 
 
+async def test_pi_gets_max_output_tokens_as_max_tokens(fakes, tmp_path):
+    """`inference.max_output_tokens` is Pi's `maxTokens` (unset above: Pi's default)."""
+    ts = endpoint_spec({"hf_router": {}, "max_output_tokens": 81920}, window=262144)
+    a = make_adapter(tmp_path / "work" / "agent-0000", "agent-0000", ts)
+    _, events = await start(a)
+    await a.send("go")
+    await read(events, "turn_ended")
+    assert pi_models(fakes)["models"] == [
+        {"id": "moonshotai/Kimi-K2.5", "contextWindow": 262144, "maxTokens": 81920}]
+    await a.close()
+
+
 async def test_pi_reaches_this_machine_through_podman(fakes, tmp_path):
     """`localhost` is the host as podman containers reach it, allowlisted; a server you run takes
     no key (Pi gets a placeholder). A running Trial keeps its endpoint and allowlist: a changed

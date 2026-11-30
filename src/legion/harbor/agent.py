@@ -90,9 +90,11 @@ class Channel:
     restore_error: str | None = None
     # Pi's endpoint, written into its models.json at every turn (the adapter keeps them to the
     # live spec, so new `urls` reach a running Trial): the server's base URL as the container
-    # reaches it, the context window it serves, and request headers (the router's bill-to)
+    # reaches it, the context window it serves, the output cap and request headers (the router's
+    # bill-to)
     base_url: str | None = None
     context_window: int | None = None
+    max_output_tokens: int | None = None  # Pi's maxTokens (inference.max_output_tokens)
     headers: dict[str, str] = field(default_factory=dict)
     metered: bool = False  # the gateway counts each call (resources.gateway): no turn usage
 
@@ -445,7 +447,8 @@ class LegionPi(TurnServer, Pi):
 
     def _build_custom_models_json(self, access, model_id):
         """Harbor's models.json with the channel's endpoint: its base URL, the model's
-        `contextWindow` (Pi's default is 128000, more than many servers take) and the
+        `contextWindow` (Pi's default is 128000, more than many servers take), `maxTokens`
+        (`inference.max_output_tokens`; Pi clamps each request to the room left) and the
         provider's `headers` (behind a gateway also X-World-Token, `$NAME` like the key: Pi
         resolves header values as it does apiKey). A copy (no secret: the key is a `$NAME` reference) goes to the
         Trial's agent dir, for the operator."""
@@ -464,6 +467,9 @@ class LegionPi(TurnServer, Pi):
             if ch.context_window:
                 for model in provider["models"]:
                     model["contextWindow"] = ch.context_window
+            if ch.max_output_tokens:  # unset: Pi's default (16384)
+                for model in provider["models"]:
+                    model["maxTokens"] = ch.max_output_tokens
         with suppress(OSError):
             (self.logs_dir / "models.json").write_text(json.dumps(models, indent=2) + "\n")
         return models

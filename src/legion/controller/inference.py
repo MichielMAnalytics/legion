@@ -15,6 +15,7 @@ A block with `preflight: false` is not checked: its window is `inference.context
 Pi's default without one.
 The window is the smallest over the servers or providers a request may reach, each one's own,
 or `inference.context_window` for one that reports none; without either, the apply is refused.
+A block's `max_output_tokens` must fit that window (minus OUTPUT_MARGIN_TOKENS for the input).
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from urllib.parse import quote
 
 import httpx
 
-from legion.models import HF_ROUTER_URL, HFRouter, Inference, SwarmSpec
+from legion.models import HF_ROUTER_URL, HFRouter, Inference, SwarmSpec, max_output_error
 
 TIMEOUT_S = 15.0
 # The `check` transport when its caller passes none (None: the network). Tests and their tiny
@@ -206,3 +207,6 @@ def check(spec: SwarmSpec, secrets: Mapping[str, str],
                 hint = (f" ({r.inference.key_env} is not set on the controller)"
                         if r.inference.key_env and key is None and "HTTP 401" in str(e) else "")
                 raise InferenceError(f"{where}: {e}{hint}") from None
+            # the block's own context_window was checked by the spec; the served one may be smaller
+            if error := max_output_error(r.inference.max_output_tokens, r.context_window):
+                raise InferenceError(f"{where}: inference.{error}")
