@@ -308,6 +308,8 @@ class Inference(BaseModel):
     @field_validator("api_key_env")
     @classmethod
     def _env_name(cls, v: str | None) -> str | None:
+        if v == "":
+            return None  # `${KEY_ENV:-}` left empty: unset, the default above
         if v is not None and not ENV_NAME_RE.match(v):
             raise ValueError(f"api_key_env {v!r} must be an env var name (the key itself never "
                              "goes in the spec)")

@@ -211,6 +211,10 @@ def loop_problems(spec: SwarmSpec) -> tuple[list[str], list[str]]:
     return refused, warnings
 
 
+UNENFORCED = ("warning: resources.message_board.rules are not enforced: agents reach the board "
+              "over the network (transport http), which has no rule proxy")
+
+
 def check_spec(spec: SwarmSpec, spec_file: str):
     """(the folder's packed tools bundle or None, warnings), or SpecError with the loop
     settings this version cannot run or a bad tools folder (`done["warnings"]` then)."""
@@ -220,10 +224,21 @@ def check_spec(spec: SwarmSpec, spec_file: str):
     refused, warnings = loop_problems(spec)
     if refused:
         raise SpecError(refused)
+    if any(ts.harbor and (board := ts.harbor.resources.get("message_board") or {})
+           and board.get("rules") and board.get("transport") == "http"
+           for ts in spec.types.values()):
+        warnings.append(UNENFORCED)
     try:
         return prepare(spec, spec_file), warnings
     except ToolsError as e:
         raise SpecError([f"{spec_file}: tools: {e}"], {"warnings": warnings}) from None
+
+
+def role_lines(spec: SwarmSpec) -> list[str]:
+    """Each Harbor role's resolved harness, model and backend, as `launch` and `init` print them."""
+    return [f"role {name}: harness {ts.harbor.config.get('harness', 'pi')}, model {ts.model}, "
+            f"backend {(ts.harbor.config.get('environment') or {}).get('backend', 'podman')}"
+            for name, ts in spec.types.items() if ts.harbor]
 
 
 def provider_backed(spec: SwarmSpec) -> bool:

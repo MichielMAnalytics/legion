@@ -364,6 +364,16 @@ async def test_board_agents_join_on_any_worker_spawned_and_reassigned(world, tmp
         assert kinds("mention") == [("w2", "agent-0000"), ("w2", "helper-0001")]
         assert kinds("warning") == [("w1", "agent-0000"), ("w2", "agent-0000"),
                                     ("w2", "agent-0001"), ("w2", "helper-0001")]
+        # without rules too, a sandbox worker's agents call the board directly (http): no
+        # socket proxy, so a private Space's gate would refuse the board at start
+        (tmp_path / "spec.yaml").write_text(SPEC.replace(
+            "{fake: {mount: MOUNT}}", f"{{fake: {{mount: false}}, message_board: {{url: '{url}', "
+            "channels: [legion-test]}}"))
+        plain = compile_spec(Spec.load(tmp_path / "spec.yaml", env={}), TASK, None).types["agent"]
+        assert "transport" not in plain.harbor.resources["message_board"]  # the spec is as written
+        hosts.append(HarborHost(tmp_path / "w3" / "_harbor" / "_worker"))
+        await hosts[-1].prepare(plain)
+        assert hosts[-1].resources.providers["message_board"].options.transport == "http"
     finally:
         for a in (second, spawned, moved):
             await a.close()

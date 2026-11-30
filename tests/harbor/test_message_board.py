@@ -240,11 +240,18 @@ def test_url_space_gate_uses_hf_token(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_TOKEN", "hf-secret")
     runtime = BoardResource({"url": "https://owner-board.hf.space"},
                             state_dir=tmp_path, agents=[], secrets=[])
+    monkeypatch.delenv("HF_TOKEN")  # a Slurm worker's secrets file is closed again after
     assert runtime._gate() == {"headers": {"Authorization": "Bearer hf-secret"},
                                "token_header": "X-Msgboard-Token"}
+    assert "hf-secret" in runtime.secrets
 
 
-async def test_space_url_http_binding_authenticates_agent_request(board, tmp_path, monkeypatch):
+async def test_agents_get_no_hub_token_so_a_private_url_space_is_refused(
+        board, tmp_path, monkeypatch):
+    """A private Space's gate takes a Hub token, which agents never get. Agents that mount the
+    worker's socket (docker, podman: transport unix) go through its proxy, which adds it (no rules
+    to check); agents that call the board directly (sandboxes: http) are refused at start. Made
+    public, agents post with their board token alone; the worker keeps its own."""
     import httpx
 
     url = "https://private-board.hf.space"
@@ -253,17 +260,21 @@ async def test_space_url_http_binding_authenticates_agent_request(board, tmp_pat
     monkeypatch.delenv("MSGBOARD_SOCKET", raising=False)
     real_client = httpx.Client
     forward = real_client()
-    seen = []
+    seen, public, waking = [], False, [503, 502]  # the first probes, while the Space wakes
+    monkeypatch.setitem(BoardResource._gated.__globals__, "GATE_WAIT", 0)  # its module's
 
     def gate(request):
         seen.append((request.headers.get("authorization"), request.headers.get("x-msgboard-token")))
-        if request.headers.get("authorization") != "Bearer hf-gate-secret":
+        if waking and request.url.path.endswith("/v1/health") and not request.headers.get(
+                "authorization"):
+            return httpx.Response(waking.pop(0), request=request)
+        if not public and request.headers.get("authorization") != "Bearer hf-gate-secret":
             return httpx.Response(401, request=request)
         headers = dict(request.headers)
         board_token = headers.pop("x-msgboard-token", None)
         if board_token:
             headers["authorization"] = f"Bearer {board_token}"
-        else:
+        elif not public:  # a public Space passes the board's own bearer on
             headers.pop("authorization", None)
         headers.pop("host", None)
         response = forward.request(request.method, board.url + request.url.raw_path.decode(),
@@ -272,22 +283,44 @@ async def test_space_url_http_binding_authenticates_agent_request(board, tmp_pat
                               content=response.content, request=request)
 
     def gated_client(*args, **kwargs):
-        if kwargs.get("base_url") == url:
+        if kwargs.get("base_url") == url or "base_url" not in kwargs:  # the proxy's: no base
             kwargs["transport"] = httpx.MockTransport(gate)
         return real_client(*args, **kwargs)
 
     monkeypatch.setattr(httpx, "Client", gated_client)
+    proxied = BoardResource({"url": url}, state_dir=tmp_path / "proxied", agents=["agent-001"],
+                            secrets=[])  # transport unix: docker, podman
+    try:
+        await proxied.start()
+        binding = proxied.bind("agent-001")
+        env, (mount,) = binding["env"], binding["mounts"]
+        assert env["MSGBOARD_TOKEN"] == "via-proxy" and "hf-gate-secret" not in json.dumps(binding)
+        for key, value in {**env, "MSGBOARD_SOCKET": mount["source"]}.items():
+            monkeypatch.setenv(key, value)
+        board_tools.post("through the proxy")
+        token = proxied.credentials["agent-001"]["token"]
+        assert seen[-1] == ("Bearer hf-gate-secret", token)  # the gate's and the agent's own
+        with Client(board.url, board.operator_token) as client:
+            assert client.read(client.channel_id("general"))["messages"][-1]["body"] == "through the proxy"
+    finally:
+        await proxied.stop()
+        monkeypatch.delenv("MSGBOARD_SOCKET")
     resource = BoardResource({"url": url, "transport": "http"},
                              state_dir=tmp_path / "external", agents=["agent-001"], secrets=[])
     try:
+        with pytest.raises(RuntimeError, match="private Space, whose gate takes a Hub token"):
+            await resource.start()
+        public = True
         await resource.start()
         binding = resource.bind("agent-001")
+        assert "MSGBOARD_HF_TOKEN" not in binding["env"]
+        assert "hf-gate-secret" not in json.dumps(binding)
         for key, value in binding["env"].items():
             monkeypatch.setenv(key, value)
-        board_tools.post("private space message")
-        assert seen[-1] == ("Bearer hf-gate-secret", binding["env"]["MSGBOARD_TOKEN"])
+        board_tools.post("public space message")
+        assert seen[-1][0] == f"Bearer {binding['env']['MSGBOARD_TOKEN']}"  # no Hub token
         with Client(board.url, board.operator_token) as client:
-            assert client.read(client.channel_id("general"))["messages"][-1]["body"] == "private space message"
+            assert client.read(client.channel_id("general"))["messages"][-1]["body"] == "public space message"
     finally:
         await resource.stop()
         forward.close()

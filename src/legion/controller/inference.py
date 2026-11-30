@@ -178,6 +178,13 @@ def check(spec: SwarmSpec, secrets: Mapping[str, str],
     with httpx.Client(transport=transport or TRANSPORT) as client:
         for name, ts in spec.types.items():
             r = ts.resolved_model
+            where = f"types.{name}.model {r.model_id!r} on {r.provider_name}"
+            key = (secrets.get(r.inference.key_env) or None) if r.inference.key_env else None
+            harness = ts.harbor.config.get("harness") if ts.harbor else None
+            if key is None and harness not in (None, "pi"):  # also with preflight: false
+                # Codex and Claude Code call their provider's API: no keyless or logged-in default
+                raise InferenceError(f"{where}: {harness} needs the secret "
+                                     f"{r.inference.key_env}, which is not set on the controller")
             old = previous.types[name].resolved_model if previous and name in previous.types else None
             if (old is not None and old.context_window and (old.inference.held(), old.model_id)
                     == (r.inference.held(), r.model_id)):
@@ -186,8 +193,6 @@ def check(spec: SwarmSpec, secrets: Mapping[str, str],
             if not r.inference.preflight:  # endpoints the controller cannot reach
                 r.context_window = r.inference.context_window
                 continue
-            where = f"types.{name}.model {r.model_id!r} on {r.provider_name}"
-            key = secrets.get(r.inference.key_env) if r.inference.key_env else None
             try:
                 got = {}
                 for url in r.inference.endpoints:

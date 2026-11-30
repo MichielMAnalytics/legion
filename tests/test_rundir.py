@@ -73,6 +73,7 @@ def test_init_creates_everything_then_changes_nothing(tmp_path):
     values = read_env_file(env_file)
     assert len(values["LEGION_TOKEN"]) > 30 and values["LEGION_WORLD_TOKEN"] != values["LEGION_TOKEN"]
     assert values["PYBOT_WORLD_TOKEN"] == values["LEGION_WORLD_TOKEN"]  # world.token_env
+    assert "LEGION_WORLD_ADMIN_TOKEN" not in values  # an external world: its own is set for it
     text = env_file.read_text()
     assert "# swarm (default: demo)\n#SWARM=demo\n" in text  # a default stays the spec's
     assert "#ANTHROPIC_API_KEY=" in text and "#HF_TOKEN=" in text  # secrets named, unset
@@ -127,6 +128,29 @@ def test_secrets_fill_without_echo_and_never_overwrite(tmp_path, monkeypatch):
     assert r.exit_code == 1 and "FAIL secrets file" in r.output
 
 
+def test_an_inference_key_named_by_a_var_is_kept_from_secrets(tmp_path):
+    """`api_key_env: ${INFERENCE_KEY_ENV:-}`: the key's name is known once the spec resolves.
+    --secrets fills it in run.env, commented as the inference key, with no "not read" note;
+    a later init keeps it and says so once."""
+    spec = {**SPEC, "inference": {"urls": ["http://fake.invalid/v1"],
+                                  "api_key_env": "${INFERENCE_KEY_ENV:-}"}}
+    src, run, sec = _folder(tmp_path, spec), tmp_path / "r", tmp_path / "secrets.env"
+    sec.write_text("INFERENCE_KEY_ENV=HF_INFERENCE_TOKEN\nHF_INFERENCE_TOKEN=hf-secret-1\nOTHER=x\n")
+    sec.chmod(0o600)
+    rep = rundir.init(run, src, secrets_file=sec, env={})
+    assert read_env_file(run / "run.env")["HF_INFERENCE_TOKEN"] == "hf-secret-1"
+    assert ("# secret: types.researcher.inference.api_key_env\nHF_INFERENCE_TOKEN=hf-secret-1\n"
+            in (run / "run.env").read_text())
+    assert [n for n in rep.notes if "not read by the spec" in n] == [
+        "--secrets: not read by the spec, not written: OTHER"]
+
+    sec.write_text("INFERENCE_KEY_ENV=HF_INFERENCE_TOKEN\nHF_INFERENCE_TOKEN=hf-secret-2\n")
+    rep = rundir.init(run, secrets_file=sec, env={})
+    assert read_env_file(run / "run.env")["HF_INFERENCE_TOKEN"] == "hf-secret-1"
+    assert [n for n in rep.notes if "HF_INFERENCE_TOKEN" in n] == [
+        "run.env HF_INFERENCE_TOKEN: kept, differs from the --secrets file"]
+
+
 def test_spec_check_fails_on_an_empty_required_var(tmp_path):
     t = SPEC["types"]["researcher"]
     spec = {**SPEC, "types": {"researcher": {**t, "env": {"NOTE": "${NS}"}}}}
@@ -167,6 +191,10 @@ def test_tokens_must_match(tmp_path):
     assert rundir.check_tokens(data, ok).ok
     assert not rundir.check_tokens(data, {**ok, "PYBOT_WORLD_TOKEN": "x"}).ok
     assert "LEGION_TOKEN" in rundir.check_tokens(data, {**ok, "LEGION_TOKEN": ""}).detail
+    url = {"world": {**data["world"], "url": "http://w:7860", "command": ["w"]}}
+    assert "LEGION_WORLD_ADMIN_TOKEN" in rundir.check_tokens(url, ok).detail  # unset
+    assert rundir.check_tokens(url, {**ok, "LEGION_WORLD_ADMIN_TOKEN": "adm"}).ok
+    assert not rundir.check_tokens(url, {**ok, "LEGION_WORLD_ADMIN_TOKEN": "w"}).ok
 
 
 class FakeBucket:
@@ -247,7 +275,10 @@ def test_world_dir_made_absolute_for_the_copy(tmp_path):
     (src / "prompts" / "system.md").write_text("x\n")
     run = tmp_path / "runs" / "r"
     rep = rundir.init(run, src, env={})
-    assert read_env_file(run / "run.env")["WORLD_DIR"] == str(tmp_path / "repo" / "worlds" / "w")
+    values = read_env_file(run / "run.env")
+    assert values["WORLD_DIR"] == str(tmp_path / "repo" / "worlds" / "w")
+    admin = values["LEGION_WORLD_ADMIN_TOKEN"]  # the run starts this `url` world: generated
+    assert len(admin) > 30 and admin not in (values["LEGION_TOKEN"], values["LEGION_WORLD_TOKEN"])
     assert _by_name(rep)["spec"].ok, _by_name(rep)["spec"].lines
     assert rundir.init(run, src, env={}).created == []
 

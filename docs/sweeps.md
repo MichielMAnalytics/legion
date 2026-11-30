@@ -44,6 +44,12 @@ preservation](https://github.com/huggingface/legion/issues/121)
 attempt history (each attempt's `attempt_id` is its run directory's name) and the
 selected completed artifact directory. Each attempt's `attempt.json` records the
 same `run_id` and its attempt number, so `legion.results.load(<attempt dir>)` gives
-matching IDs, with each agent's outcome and reward ([run results](results.md)).
+matching IDs, with each agent's outcome and reward ([run results](results.md)). Its
+`run.env` also keeps the values the spec's `${VAR}`s took from your shell (`VLLM_URL`, say), so
+the attempt reads the same offline. The sweep never copies a secret from your shell there:
+not a name the spec uses as a key or token, not a secret-looking name, and not a value from
+`--secrets`. A value with a line break or a single quote is left out too. Names that `cluster.env`
+or `--secrets` set keep those values. `run.env` (mode 600) still holds what `legion init` writes
+to it: the per-run tokens and the `--secrets` keys the spec reads.
 Each experiment can read the verifier files there to compute its team and sweep
 scores.

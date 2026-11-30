@@ -149,19 +149,47 @@ def test_a_placement_without_records_still_counts(tmp_path):
         "a": (["w0", "w1"], Outcome.WORKER_REPLACED), "b": (["w0"], Outcome.COMPLETED)}
 
 
-@pytest.mark.parametrize("launches, outcome", [(0, Outcome.COMPLETED),
-                                               (2, Outcome.WORKER_REPLACED)])
-def test_a_malformed_record_falls_back_to_the_launches(tmp_path, launches, outcome):
-    """A worker with an unreadable record is read as one without records: from its launch
-    files, if any; loading never fails on it."""
+@pytest.mark.parametrize("launches", [0, 3])
+@pytest.mark.parametrize("exit, outcome", [("preempted", Outcome.PREEMPTED),
+                                           ("drained", Outcome.WORKER_REPLACED)])
+def test_a_malformed_record_keeps_its_valid_siblings(tmp_path, launches, exit, outcome):
+    """An unreadable incarnation record is a launch nothing is known about: the worker's valid
+    records still count (a preemption stays preempted), and with it the worker launched twice.
+    Its launch files fill in a launch no record shows (the third). Loading never fails on it."""
     run = slurm_run(tmp_path)
-    record(run / "results/r/_workers", "w0", 1, ["agent-001", "agent-002"], "drained")
+    record(run / "results/r/_workers", "w0", 1, ["agent-001", "agent-002"], exit)
     write(run / "results/r/_workers/w0" / f"{2:032x}.json", {"agents": None})
-    for n in range(launches):
+    for n in range(1, launches + 1):  # the two records' launches, and one without a record
         write(run / "launch" / f"w0-{n:032x}.env", "WORKER_ID=w0\n")
     r = results.load(run)
-    assert r.outcome is outcome and all(not i.recorded for w in r.workers for i in w.incarnations)
-    assert [len(w.incarnations) for w in r.workers] == ([launches] if launches else [])
+    assert r.outcome is outcome and {a.outcome for a in r.agents} == {outcome}
+    assert [(i.id[-1], i.exit, i.recorded) for i in r.workers[0].incarnations] == [
+        ("1", exit, True), ("2", None, False), *([("3", None, False)] if launches else [])]
+
+
+@pytest.mark.parametrize("receipt, outcome, why", [
+    ({"phase": "setup_failed", "note": "legion init failed: bucket"}, Outcome.HARNESS_ERROR,
+     "attempt.json: setup_failed (legion init failed: bucket)"),
+    ({"phase": "preparing"}, Outcome.UNKNOWN, "attempt.json: preparing")])
+def test_an_attempt_with_only_its_receipt(tmp_path, receipt, outcome, why):
+    """A sweep attempt that stopped before staging its experiment has only attempt.json: it
+    loads, with the receipt's IDs and outcome, and no spec error."""
+    run = tmp_path / "sweep-ab12-cell-r1"
+    write(run / "attempt.json", receipt | {"run_id": "sweep-ab12-cell", "attempt": 1})
+    r = results.load(run)
+    assert (r.run_id, r.attempt_id, r.attempt) == ("sweep-ab12-cell", run.name, 1)
+    assert (r.outcome, r.reasons) == (outcome, [why, "no agents"])
+
+
+def test_bare_trial_names_order_by_number(tmp_path):
+    """Trial folders named tN (as legion sweep's checks read them) order by N: t10 is after t2."""
+    run = slurm_run(tmp_path)
+    write(run / "results/r/agent-001/trials/t2/result.json",
+          {"exception_info": {"exception_type": "RuntimeError"}})
+    write(run / "results/r/agent-001/trials/t10/result.json", DONE)
+    r = results.load(run)
+    assert [t.name for t in r.agent("agent-001").trials] == ["r-agent-001-t1", "t2", "t10"]
+    assert r.outcome is Outcome.COMPLETED
 
 
 def test_one_local_bundle_wins_over_a_run_dir_layout(tmp_path):
@@ -184,3 +212,13 @@ def test_the_results_command_needs_no_controller(tmp_path, monkeypatch):
         out = CliRunner().invoke(cli.app, argv)
         assert out.exit_code == 0, out.output
         assert json.loads(out.output)["outcome"] == "completed"
+
+
+def test_files_named_like_a_run_layout_are_not_a_run(tmp_path):
+    """A plain file called `results` or `experiment`, or a folder called attempt.json, is no
+    Slurm run directory or sweep attempt."""
+    write(tmp_path / "results", "x")
+    write(tmp_path / "experiment", "x")
+    (tmp_path / "attempt.json").mkdir()
+    with pytest.raises(ValueError, match="not a local run bundle"):
+        results.load(tmp_path)

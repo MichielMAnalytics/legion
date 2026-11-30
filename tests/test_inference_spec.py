@@ -36,6 +36,17 @@ def test_the_hf_router_is_the_default():
     assert r.pricing == [0, 0, 0]
 
 
+@pytest.mark.parametrize("block, key", [
+    ({"urls": ["http://gpu-01:8000/v1"]}, None),
+    ({"hf_router": {}}, "HF_TOKEN"),
+    ({"hf_jobs": {"flavor": "a100-large", "tool_call_parser": "hermes"}}, "HF_TOKEN")])
+def test_an_empty_api_key_env_is_unset(block, key):
+    """`api_key_env: ${KEY_ENV:-}` left empty: the block's own default key, as if unset."""
+    inference = Inference(**block, api_key_env="")
+    assert inference.api_key_env is None and inference.key_env == key
+    assert inference == Inference(**block)
+
+
 @pytest.mark.parametrize("namespace", [" ", "my org", "org\n", "org\r\nX-HF-Bill-To: other",
                                        "org/other", "ümlaut", "_org"])
 def test_both_spec_forms_reject_malformed_namespace(namespace):

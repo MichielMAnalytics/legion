@@ -1,18 +1,85 @@
 """The small, deliberately strict experiment interface."""
 
+import dataclasses
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 import yaml
 from huggingface_hub import get_token
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from legion.models import NO_KEY, Inference
+from legion.registry import load
 
 PI_VERSION = "1.5.0"
+
+
+@dataclass(frozen=True)
+class Harness:
+    """A harness legion serves turns with: its turn server (legion.harbor.agent; its Harbor
+    class names the wire APIs it speaks), the env name its model key takes in the agent
+    (None: the role's own `api_key_env`), the one provider host it may call (None: any), and
+    the agent env that masks what Harbor would otherwise read from the worker's own env (a
+    local worker has the operator's shell): another login, key or auth mode."""
+
+    agent: str
+    key: str | None = None
+    host: str | None = None
+    mask: dict[str, str] = dataclasses.field(default_factory=dict)  # Harbor's bools take "0", not ""
+
+
+HARNESSES = {
+    "pi": Harness("legion.harbor.agent:LegionPi"),
+    "codex": Harness("legion.harbor.agent:LegionCodex", "OPENAI_API_KEY",
+                     "api.openai.com", {"CODEX_API_KEY": "", "CODEX_AUTH_JSON_PATH": "",
+                                        "CODEX_FORCE_AUTH_JSON": "0"}),
+    "claude-code": Harness("legion.harbor.agent:LegionClaudeCode", "ANTHROPIC_API_KEY",
+                           "api.anthropic.com", {
+                               "ANTHROPIC_AUTH_TOKEN": "", "CLAUDE_CODE_OAUTH_TOKEN": "",
+                               "CLAUDE_FORCE_OAUTH": "0", "CLAUDE_CODE_USE_BEDROCK": "0",
+                               "AWS_BEARER_TOKEN_BEDROCK": ""}),
+}
+HarnessName = Literal["pi", "codex", "claude-code"]
+
+
+def api_format(harness, inference, where="inference"):
+    """The wire API a role of `harness` speaks on `inference`: Pi's is the block's; Codex's and
+    Claude Code's, left unset, the one their Harbor class speaks. ValueError: one it does not."""
+    if harness == "pi":
+        return inference.api_format
+    speaks = [f.value for f in load(HARNESSES[harness].agent).MODEL_CONNECTION.supported_api_formats]
+    if "api_format" not in inference.model_fields_set and len(speaks) == 1:
+        return speaks[0]
+    if inference.api_format not in speaks:
+        raise ValueError(f"{where}.api_format: harness {harness} speaks {', '.join(speaks)}, "
+                         f"not {inference.api_format}")
+    return inference.api_format
+
+
+def reasoning_effort(harness, inference, where="inference"):
+    """`inference.reasoning_effort` (Pi's levels) as the harness takes it, Codex's "none" for
+    "off". ValueError: a level its Harbor class does not take."""
+    value = inference.reasoning_effort
+    if value is None or harness == "pi":
+        return value
+    value = "none" if harness == "codex" and value == "off" else value
+    try:
+        load(HARNESSES[harness].agent).options_model.model_validate({"reasoning_effort": value})
+    except ValidationError:
+        raise ValueError(f"{where}.reasoning_effort: harness {harness} does not take "
+                         f"{inference.reasoning_effort}") from None
+    return value
 # Legion's own resource providers and tools, shipped inside the package.
 BUILTIN = Path(__file__).resolve().parent / "builtin"
 
@@ -145,7 +212,7 @@ class SuccessCheck(Settings):
 
 class Config(Settings):
     name: str = Field(default="pi-team", pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-    harness: Literal["pi"] = "pi"
+    harness: HarnessName = "pi"
     success_check: SuccessCheck | None = None
     model: str = Field(min_length=1)
     inference: Inference = Field(default_factory=Inference)

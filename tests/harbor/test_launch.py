@@ -73,6 +73,13 @@ def test_api_format_reaches_native_pi(monkeypatch, tmp_path, api_format, url, pi
     [provider] = agent._build_custom_models_json(
         agent.model_connection, spec.model)["providers"].values()
     assert (provider["api"], provider["baseUrl"]) == (pi_api, url)
+    if api_format != "openai_chat_completions":  # the one-shot path resolves it as compile does
+        harness = "codex" if api_format == "openai_responses" else "claude-code"
+        spec.harness, spec.inference.api_format = harness, "openai_chat_completions"
+        spec.inference.model_fields_set.discard("api_format")  # left unset in the YAML
+        config = launch.build_trial_config(
+            spec, resolved, tmp_path, "agent-001", "instructions", spec.api_key())
+        assert config.agent.model_api_format == api_format
 
 
 @pytest.fixture

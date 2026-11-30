@@ -62,7 +62,7 @@ inference:
 | `hf_jobs.startup_timeout` | How long legion waits for every replica to answer (default `20m`). |
 | `hf_jobs.replicas` | Servers of the model (default 1); each agent calls one, as with several `urls`. |
 | `hf_jobs.image` | The vLLM image (default `vllm/vllm-openai:v0.33.0`). |
-| `api_key_env` | The env var that holds the key (never the key itself). Default: `HF_TOKEN` for `hf_router` and `hf_jobs`, none for `urls`. |
+| `api_key_env` | The env var that holds the key (never the key itself). Default: `HF_TOKEN` for `hf_router` and `hf_jobs`, none for `urls`. Empty is unset, so `${KEY_ENV:-}` makes it optional. |
 | `max_working` | See [`max_working`](#max_working). |
 | `context_window` | The model's context window in tokens, for servers that do not report one. |
 | `reasoning_effort` | Pi's `--thinking` level (`off` ... `max`). |

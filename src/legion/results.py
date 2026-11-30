@@ -47,7 +47,7 @@ RECEIPT = "attempt.json"  # a sweep attempt's receipt in its run dir: run_id and
 # Harbor's own timeouts (harbor.trial.errors); any other exception in a Trial is a harness error
 TIMEOUTS = frozenset({"AgentTimeoutError", "AgentSetupTimeoutError", "VerifierTimeoutError",
                       "EnvironmentStartTimeoutError"})
-_TRIAL = re.compile(r".*-t(\d+)")
+_TRIAL = re.compile(r"(?:.*-)?t(\d+)")  # <swarm>-<agent>-tN, or a bare tN (as legion sweep)
 _LAUNCH = re.compile(r"(.+)-([0-9a-f]{32})\.env")
 _ATTEMPT = re.compile(r"(.+)-r(\d+)")
 
@@ -188,8 +188,8 @@ def load(path: str | Path) -> RunResult:
     bundles = [p.parent for p in sorted(root.glob(".legion/*/run.json")) if _bundle(p.parent)]
     if len(bundles) == 1:  # before the Slurm layout: a local run dir may hold experiment/ too
         return _local(bundles[0], _bundle(bundles[0]))
-    if (root / "experiment").is_dir() or (root / "results").is_dir():
-        return _slurm(root)
+    if (root / "experiment").is_dir() or (root / "results").is_dir() or (root / RECEIPT).is_file():
+        return _slurm(root)  # a sweep attempt may hold only its receipt (setup failed early)
     found = f"{len(bundles)} run bundles under .legion/" if bundles else "no run"
     raise ValueError(f"{root}: not a local run bundle or a Slurm run directory ({found})")
 
@@ -265,16 +265,18 @@ def _trials(root: Path, base: Path) -> dict[str, list[TrialResult]]:
 
 
 def _incarnations(folder: Path) -> dict[str, list[Incarnation]]:
-    """Worker id -> its recorded incarnations, by start. A worker with an unreadable record has
-    none: its history is incomplete, so it is read as a worker without records."""
+    """Worker id -> its recorded incarnations, by start. An unreadable record is still a launch,
+    with nothing known about it (`recorded` False): its valid siblings are kept."""
     out: dict[str, list[Incarnation]] = {}
     for worker in sorted(folder.iterdir()) if folder.is_dir() else []:
-        try:
-            incs = [Incarnation.model_validate(
-                        {k: v for k, v in _read(path).items() if k in Incarnation.model_fields}
-                        | {"id": path.stem}) for path in sorted(worker.glob("*.json"))]
-        except (AttributeError, ValueError):  # not a JSON object, or not a record
-            continue
+        incs = []
+        for path in sorted(worker.glob("*.json")):
+            try:
+                incs.append(Incarnation.model_validate(
+                    {k: v for k, v in _read(path).items() if k in Incarnation.model_fields}
+                    | {"id": path.stem}))
+            except (AttributeError, ValueError):  # not a JSON object, or not a record
+                incs.append(Incarnation(id=path.stem, recorded=False))
         if incs:
             out[worker.name] = sorted(incs, key=lambda i: (
                 i.started_at is None, i.started_at or datetime.min.replace(tzinfo=UTC)))
@@ -288,7 +290,9 @@ def _agent(name: str, trials: list[TrialResult], workers: list[WorkerResult]) ->
     incs, crashes = [], 0
     for w in held:  # each worker on its own evidence
         if mine := [i for i in w.incarnations if i.recorded and name in i.agents]:
-            incs += mine  # the launches it was placed on: crashes before it arrived are not its own
+            # the launches it was placed on (crashes before it arrived are not its own), and
+            # any whose record is unreadable: it may have held the agent too
+            incs += mine + [i for i in w.incarnations if not i.recorded]
         else:  # no record names it (none written, or its assignment's write failed): all of it,
             incs += w.incarnations or [Incarnation(id=w.id, recorded=False)]  # at least its placement
             crashes += w.crashes
@@ -434,7 +438,9 @@ def _slurm(root: Path) -> RunResult:
         for name in ("cluster.env", "run.env"):  # later wins, as `legion --run` reads them
             if (root / name).is_file():
                 env |= read_env_file(root / name)
-        spec = Spec.load(root / "experiment" / "spec.yaml", env)
+        # a sweep attempt whose setup failed before staging its experiment has only its receipt
+        if (root / "experiment").is_dir() or not (root / RECEIPT).is_file():
+            spec = Spec.load(root / "experiment" / "spec.yaml", env)
     except ValidationError as e:  # where and which check: its message may quote the input,
         err = e.errors(include_url=False, include_input=False)[0]  # a resolved secret
         reasons.append((Outcome.UNKNOWN, f"spec: {'.'.join(map(str, err['loc']))}: {err['type']}"))
@@ -455,7 +461,10 @@ def _slurm(root: Path) -> RunResult:
             launches.setdefault(m[1], []).append(m[2])
     workers = {}
     for wid in sorted(set(records) | set(launches)):
-        incs = records.get(wid) or [Incarnation(id=i, recorded=False) for i in launches[wid]]
+        incs = list(records.get(wid, []))
+        if not incs or not all(i.recorded for i in incs):  # no records, or an unreadable one
+            known = {i.id for i in incs}
+            incs += [Incarnation(id=i, recorded=False) for i in launches.get(wid, []) if i not in known]
         workers[wid] = WorkerResult(id=wid, incarnations=incs,
                                     agents=sorted({a for i in incs for a in i.agents}))
     for w in workers.values():  # an older run: no records say which agents it held

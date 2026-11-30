@@ -126,7 +126,7 @@ class HarborHost:
         from harbor.models.task.id import GitTaskId
 
         from legion.harbor import sources
-        from legion.harbor.resources import Resources
+        from legion.harbor.resources import Resources, for_backend
         from legion.harbor.spec import Spec
         from legion.harbor.tools.bundle import build_tool_bundle
 
@@ -163,9 +163,10 @@ class HarborHost:
             key = secret_env().get(name) if name else None
             # a resource without the add hook gets the type's roster, as the upstream launcher
             # gives it; one with it is told each agent placed here (adapters/harbor.py)
+            options = for_backend(h.resources, config.environment.backend)
             with exposed():  # the plugins read their tokens (token_env) from os.environ
                 resources = Resources(
-                    config.resources_dir, h.resources, run_dir=self.root,
+                    config.resources_dir, options, run_dir=self.root,
                     agents=[name for name, role in h.roster.items() if role == h.role],
                     secrets=[key] if key else [],
                     required=self.bundle.manifest["requires"] if self.bundle else (),

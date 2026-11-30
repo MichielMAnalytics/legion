@@ -17,8 +17,19 @@ runs the other teammates, the judges and a model gateway (`model-compat`) in its
 - On an HF cluster CPU node, use Legion’s [Podman setup](../../docs/slurm.md).
 - Inference is paid, including the partner and judge calls of team episodes.
 
-Credentials stay in the shell that runs `legion launch`; local workers inherit it and compose
-passes them to the task's services. The spec only names them.
+### Prerequisites
+
+Set the evaluated model's key and readout key in separate exports, so the latter receives the
+actual key value:
+
+```sh
+export GEMINI_API_KEY=...   # plus the partner and judge keys below
+export CI_PRIVATE_READOUT_API_KEY="$GEMINI_API_KEY"
+```
+
+Set `CI_PARTNER_QWEN14_API_KEY` too: the task validates it even for Sharing. Credentials stay
+in the shell that runs `legion launch`; local workers inherit them and compose passes them to
+the task's services. The spec only names them.
 
 | Variable | Purpose |
 |---|---|
@@ -27,6 +38,13 @@ passes them to the task's services. The spec only names them.
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` | partner models and judges |
 | `HARNESS_VLLM_ENDPOINTS` + `HARNESS_VLLM_API_KEY`, or `HARNESS_OPENAI_COMPAT` + `CI_PARTNER_QWEN14_API_KEY` | the Qwen3-14B partner ([dataset README](https://huggingface.co/datasets/HuggingFaceSwarms/collaborative-intelligence-benchmark#setup)) |
 | `ANTHROPIC_WORKSPACE_ID` | only if your Anthropic key requires it |
+
+For an OpenAI-compatible Qwen partner endpoint, the mapping is JSON keyed by the partner's
+model name; `api_key_env` names the variable holding the credential:
+
+```sh
+export HARNESS_OPENAI_COMPAT='{"Qwen/Qwen3-14B":{"base_url":"https://<endpoint>/v1","api_key_env":"CI_PARTNER_QWEN14_API_KEY","model":"<provider-model-id>"}}'
+```
 
 ## Run one case
 
@@ -62,26 +80,55 @@ Set the variables for one command, as the spec reads them:
 ## A whole dimension
 
 The benchmark runs each scenario's solo first; a passing solo unlocks three team seeds, and the
-dataset's scorer aggregates them. Until `legion sweep` exists, `parity.py` runs one dimension
-that way, one `legion launch` per case in its own folder, and writes `scores.json` with the
-pinned dataset's scorer. It
-needs a clone of the dataset at the spec's revision and supports Sharing (`manifest.json`); the
-other dimensions use aliases and reader grading, which the
-[dataset's sweep](https://huggingface.co/datasets/HuggingFaceSwarms/collaborative-intelligence-benchmark#run)
-still handles.
+dataset's scorer aggregates them. Until `legion sweep` supports gated schedules, `parity.py`
+runs one dimension that way, one `legion launch` per case in its own folder, and writes
+`scores.json` with the pinned dataset's scorer. It needs a clone of the dataset at the spec's
+revision and supports Sharing (`manifest.json`); the
+other dimensions use aliases and reader grading and are not supported by this driver.
 
 ```sh
 git clone https://huggingface.co/datasets/HuggingFaceSwarms/collaborative-intelligence-benchmark ../cib-harbor
-git -C ../cib-harbor checkout 2404577cc0b03402a86b7195ac62500664f3a75e
+git -C ../cib-harbor checkout 070e8bf4264f0d88d88d0286e2772fb497f147ba
 git -C ../cib-harbor lfs install --local  # without it, the pull leaves pointer files
 git -C ../cib-harbor lfs pull
 uv run --with ../cib-harbor/adapter python experiments/cib/parity.py --dataset ../cib-harbor \
   --output results/cib/sharing --concurrency 2
 ```
 
-Add `--case <task-id>` to run and score just one case with incomplete coverage allowed.
+To run and score just the default solo case with incomplete coverage allowed (`parity.py`
+sets `allow_incomplete` for `--case`):
+
+```sh
+uv run --with ../cib-harbor/adapter python experiments/cib/parity.py --dataset ../cib-harbor \
+  --output results/cib/single --case ci-sharing-h2-r-choosing-the-safe-field-station-solo-s0
+```
+
 Running the same configuration again reuses admitted cases and waits for live local controllers.
 Unavailable attempts are retained when the driver starts a retry. Use a fresh output directory
 for a new model, gateway configuration or manifest. Workers download the task with
 `huggingface_hub`, which fetches the Git LFS archives as files, so they need no `git-lfs`. The
 parity clone above is plain Git, so it still needs the `lfs install` line.
+
+For a small Sharing validation on a cluster CPU node with Podman configured, create a
+one-scenario manifest (the solo and its three team seeds), then run the same driver. It runs
+all solo cells first and starts team seeds only for a passing solo:
+
+```sh
+python - <<'PY'
+import json
+from pathlib import Path
+
+root = Path('../cib-harbor')
+manifest = json.loads((root / 'manifest.json').read_text())
+scenario = 'h2_r_choosing_the_safe_field_station'
+manifest['tasks'] = [t for t in manifest['tasks'] if t['identity']['scenario_id'] == scenario]
+(root / 'manifest-sharing-small.json').write_text(json.dumps(manifest, indent=2) + '\n')
+PY
+uv run --with ../cib-harbor/adapter python experiments/cib/parity.py --dataset ../cib-harbor \
+  --manifest manifest-sharing-small.json --output results/cib/sharing-small --concurrency 2
+```
+
+This uses local controllers on the node where the command runs; keep that allocation alive until
+the driver exits. Results in `scores.json` are partial benchmark coverage, not a full Sharing score.
+If invoking the dataset scorer directly against the full manifest for a single-scenario run,
+pass `--allow-incomplete`; the filtered manifest above instead describes only that scenario.

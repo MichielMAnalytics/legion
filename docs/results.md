@@ -29,7 +29,9 @@ gives the same result, and a saved result stays valid next to its run.
 - a folder holding exactly one bundle under `.legion/`, such as a CIB case folder. This wins
   over the Slurm layout below, so a local `legion init` folder with `experiment/` reads as its
   bundle;
-- a Slurm run directory, `legion init`'s RUN_DIR ([Slurm](slurm.md)).
+- a Slurm run directory, `legion init`'s RUN_DIR ([Slurm](slurm.md)), or a `legion sweep`
+  attempt's directory, including one that holds only its `attempt.json` because its setup failed
+  before the experiment was staged.
 
 Read a Slurm run after `legion stop --release`. Its Trials are verified as the workers drain.
 
@@ -129,19 +131,27 @@ slurm: RUN_DIR/
   launch/<worker>-<incarnation>.env           one per worker launch
 ```
 
-Each worker launch writes an incarnation record. The records decide which launches an agent
-ran on, so a crash before an agent arrived doesn't count against it. It records the Slurm job, host, start time and
-the agents placed on the worker as they arrive. It is completed with `ended_at` and `exit` once
-the worker has drained (its Trials ended and were verified) or has been preempted. A worker that
-was killed leaves its record without an exit. Runs from before these records exist still show
-relaunches through their `launch/` env files, but which agents the worker held is unknown, so
-the run itself is `worker_replaced`. Records are trusted per worker: a worker with records
-ignores its launch files, because one is written before `sbatch` and stays when a submission is
-refused, while a worker whose record writes failed, or with an unreadable record, keeps its launch
-evidence. An agent that no
-record names, though `run.json` places it on a worker, is judged on that worker's whole history,
-and that placement counts as a launch even when the worker left no history. Spec errors are reported by
-field and kind only (`spec: inference.api_key_env: value_error`), never with the resolved value.
+Each worker launch writes an incarnation record: its Slurm job, host and start time, and the
+agents placed on it as they arrive. `ended_at` and `exit` are added once the worker has drained
+(its Trials ended and were verified) or has been preempted. A worker that was killed, stopped
+before its drain finished or found itself stale leaves no exit. The records decide which
+launches an agent ran on, so a crash before an agent arrived doesn't count against it.
+
+Records are trusted per worker:
+- A worker with records ignores its `launch/` env files. One is written before `sbatch` and stays
+  when a submission is refused.
+- A worker without records keeps its launch evidence. That covers older runs and failed record
+  writes. Which agents it held is unknown, so the run itself is `worker_replaced` when it
+  launched twice.
+- An unreadable record is still a launch with nothing known about it. The worker's valid
+  records keep counting (a preemption stays `preempted`), its launch files fill in, and its
+  agents count it as one of their launches.
+- An agent that no record names, though `run.json` places it on a worker, is judged on that
+  worker's whole history. That placement counts as a launch even when the worker left no
+  history.
+
+Spec errors are reported by field and kind only (`spec: inference.api_key_env: value_error`),
+never with the resolved value.
 
 Keeping Trial results across a relaunch is still open
 ([#121](https://github.com/huggingface/legion/issues/121)). Until it lands, the affected agents

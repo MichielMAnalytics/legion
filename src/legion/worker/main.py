@@ -1002,6 +1002,8 @@ class Worker:
                 "drain: %d agents finished in %.1f s, %s; bucket %s", len(self.agents),
                 loop.time() - t0, f"NOT synced: {', '.join(unsynced)}" if unsynced else "all synced",
                 self.sync.stats.since(snap) if self.sync else {})
+        if self._terminating or self.stale:  # preempt(), terminate() or abandon() cut it short:
+            return  # its Trials were cancelled, and it ends the run once its own sync is done
         self._drain_done = True
         self._drained.set()
 
@@ -1052,7 +1054,8 @@ class Worker:
             # before `drained`: that heartbeat lets the controller cancel the job at once.
             # Not in a preemption's budget: the job ends anyway
             await self.harbor.close()
-            self.record.write(exit="drained")  # its Trials ended, verified and kept
+            if self._drain_done:  # its Trials ended, verified and kept; terminate() and
+                self.record.write(exit="drained")  # abandon() cancel them: no exit recorded
             # the loops are stopped: the heartbeat after the events flush is the last one
             self.drained = self._drain_done
             await self._final_reports()

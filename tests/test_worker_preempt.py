@@ -147,6 +147,30 @@ async def test_sigusr1_preempts_within_budget_and_restart_restores(tmp_path):
     assert await asyncio.wait_for(run2, 10) == 0
 
 
+async def test_a_preemption_during_a_drain_finishes_its_sync(tmp_path):
+    """SIGUSR1 while a drain waits for a turn: the cut drain does not end the run. run() waits
+    for preempt() to sync the agent and write its marker, and the last heartbeat says
+    preempted."""
+    store = SlowStore(delay=0.5)
+    ctrl = FakeController()
+    ctrl.batches = [[AssignCommand(agent="researcher-0000", type="researcher",
+                                   spec=spec(turn_timeout="10m"), restore=False),
+                     PromptCommand(agent="researcher-0000", prompt_id="p", text="long")]]
+    worker, _, sync = make(tmp_path, ctrl, store, turn_time=600)
+    run = asyncio.create_task(worker.run())
+    await until(lambda: "researcher-0000" in worker.agents
+                and worker.agents["researcher-0000"].turn_id, timeout=5)
+    draining = asyncio.create_task(worker.drain("deadline"))
+    await until(lambda: worker.draining)
+    await asyncio.sleep(0.1)  # the drain waits for the turn
+    os.kill(os.getpid(), signal.SIGUSR1)
+    assert await asyncio.wait_for(run, 25) == PREEMPT_EXIT
+    assert worker.preempt_synced and set(sync.pushed) == {"researcher-0000"}
+    assert f"sw/_workers/{WID}/preempted.json" in store.files
+    assert ctrl.heartbeats[-1].preempted is True
+    await asyncio.wait_for(draining, 5)
+
+
 async def test_preempt_is_bounded_by_the_budget(tmp_path):
     store = SlowStore(delay=2.5)  # a bucket that hangs past the budget and the bound below
     ctrl = FakeController()
