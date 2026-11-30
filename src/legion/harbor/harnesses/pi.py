@@ -11,7 +11,7 @@ from harbor.trial.hooks import TrialEvent
 from ..config import PI_VERSION
 from ..results import read_agent_text
 
-# Harbor 0.25 writes models.json after AGENT_START and does not expose Pi's
+# Harbor 0.27 writes models.json after AGENT_START and does not expose Pi's
 # supportsDeveloperRole setting. Use Pi's native extension hook instead.
 PI_CONFIG_DIR = "/tmp/harbor-pi-agent"
 OUTPUT_BUDGET_EXTENSION_PATH = f"{PI_CONFIG_DIR}/extensions/legion-output-budget.js"
@@ -235,8 +235,9 @@ class ImagePi(Pi):
 
     async def exec_as_agent(self, environment, command, *args, **kwargs):
         if self._preinstalled:
-            # Harbor 0.25 sources nvm before every turn, even with a system Node.
-            command = command.removeprefix(". ~/.nvm/nvm.sh; ")
+            # Harbor 0.27 sources nvm before every turn (after reading the instruction
+            # variable), even with a system Node.
+            command = command.replace(". ~/.nvm/nvm.sh; ", "", 1)
         return await super().exec_as_agent(environment, command, *args, **kwargs)
 
 

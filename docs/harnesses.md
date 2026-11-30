@@ -175,7 +175,7 @@ legion's turn server adds it: every turn after the first runs `agy --continue`. 
 conversations under `$HOME/.gemini/antigravity-cli/conversations` (SQLite files); after each
 turn they are copied to the agent's session dir and synced like the other harnesses' sessions,
 and a relaunched worker puts them back before the next turn. The `--continue` relies on how
-Harbor 0.25.0 starts agy; `tests/harbor/test_adapter.py` checks it, so a Harbor upgrade that
+Harbor 0.27.0 starts agy; `tests/harbor/test_adapter.py` checks it, so a Harbor upgrade that
 changes it fails there.
 
 Antigravity speaks only Google's `generateContent` API, so it runs Gemini models, not open

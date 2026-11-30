@@ -338,7 +338,7 @@ A dataset is ready for Legion when it doesn't need Legion:
 
 ```sh
 # a clean environment with only Harbor, at the version in Legion's pyproject.toml
-uv venv /tmp/harbor-only && uv pip install -p /tmp/harbor-only 'harbor==0.25.0'
+uv venv /tmp/harbor-only && uv pip install -p /tmp/harbor-only 'harbor==0.27.0'
 /tmp/harbor-only/bin/harbor run -p tasks/my-task -a oracle  # the reference solution scores full reward
 /tmp/harbor-only/bin/harbor run -p tasks/my-task -a nop     # doing nothing scores 0
 ! grep -rniI legion tasks/                                  # succeeds when nothing matches

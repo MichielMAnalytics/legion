@@ -8,7 +8,7 @@ import pytest
 from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.environments.docker.docker import DockerEnvironment
 from harbor.environments.factory import EnvironmentFactory
-from harbor.models.task.config import EnvironmentConfig
+from harbor.models.task.config import EnvironmentConfig, TaskOS
 from harbor.models.trial.config import ArtifactConfig
 from harbor.models.trial.config import EnvironmentConfig as TrialEnvironmentConfig
 from harbor.models.trial.paths import TrialPaths
@@ -66,6 +66,8 @@ async def test_filtered_transfer_retries_and_cleans_only_its_archives(tmp_path, 
 
 
 class ArtifactEnvironment:
+    os = TaskOS.LINUX  # Harbor 0.27's artifact handler reads it
+
     def __init__(self, probe="y", is_dir=True):
         self.probe, self.is_dir = probe, is_dir
 

@@ -1,7 +1,7 @@
 """legion's Harbor verifier, loaded through `VerifierConfig.import_path` (build_trial_config sets
 it for every Trial: `VERIFIER`).
 
-Harbor 0.25.0's Verifier resolves a task's `[verifier.env]` `${NAME}` from os.environ, where a
+Harbor 0.27.0's Verifier resolves a task's `[verifier.env]` `${NAME}` from os.environ, where a
 worker keeps its own credentials (LEGION_TOKEN, HF_TOKEN, a sandbox key) and a Slurm worker has
 none of its secrets (legion.secrets_file removes them). This one resolves it once, when the
 verifier runs and for its own exec only, by one rule:
@@ -204,7 +204,7 @@ def redact(text, values):
 
 
 def _bundled_tests(task, step_name):
-    """Harbor 0.25.0's factory drops `skip_tests_upload` for an import_path verifier: a separate
+    """Harbor 0.27.0's factory drops `skip_tests_upload` for an import_path verifier: a separate
     verifier whose image bundles the tests needs it (as Trial._run_separate_verifier sets it)."""
     step_cfg = next((s for s in task.config.steps or [] if s.name == step_name), None)
     definition = resolve_verifier_environment_definition(task.config, task.paths, step_cfg)
@@ -212,7 +212,7 @@ def _bundled_tests(task, step_name):
 
 
 class Verifier(verifier.Verifier):
-    """Harbor 0.25.0's Verifier with `[verifier.env]` resolved by the rule above. `secrets`:
+    """Harbor 0.27.0's Verifier with `[verifier.env]` resolved by the rule above. `secrets`:
     the spec's `task.secrets` (VerifierConfig.kwargs). Takes Harbor's arguments, positional or
     not."""
 

@@ -2,7 +2,6 @@
 it for every Trial: `ENVIRONMENTS`)."""
 
 import asyncio
-import collections
 import contextlib
 import contextvars
 import dataclasses
@@ -49,6 +48,8 @@ PROBE_RETRIES, PROBE_BACKOFF = 3, 5.0
 # threads), and the classes whose probe passed: never probed or cleared again (EgressProbe)
 _PROBE_LOCK = threading.Lock()
 _EGRESS_OK: set[type] = set()
+# The variable Harbor's agents (Pi, Claude Code) pass the task's instruction in
+_INSTRUCTION = re.compile(r"[A-Z][A-Z0-9_]*_INSTRUCTION_[0-9A-F]{32}")
 
 
 # `compose exec`'s flags that take a value (docker compose's and podman-compose 1.5's), and
@@ -93,10 +94,11 @@ class _EnvOffArgv:
     """Harbor's `compose exec -e NAME=value` (the agent's env: the inference key, resource
     tokens) puts the value in an argv every user of the node reads (`ps`). For the agent's env
     names (`secret_names`, from the adapter) and every sensitive-looking one (Harbor's
-    `is_sensitive_env_key`: the key Harbor's Pi passes as OPENAI_API_KEY, a task's *_TOKEN) it
-    passes `-e NAME`, and the value goes in the compose process's own environment, which podman
-    and docker read a bare NAME from (podman-compose 1.5: `--env NAME`). Any other name (a
-    task's PATH or STORAGE_DRIVER, which would steer the host's compose there) keeps
+    `is_sensitive_env_key`: the key Harbor's Pi passes as OPENAI_API_KEY, a task's *_TOKEN), and
+    for the variable Harbor's agents pass the task instruction in (`_INSTRUCTION`), it passes
+    `-e NAME`, and the value goes in the compose process's own environment, which podman and
+    docker read a bare NAME from (podman-compose 1.5: `--env NAME`). Any other name (a task's
+    PATH or STORAGE_DRIVER, which would steer the host's compose there) keeps
     `-e NAME=value`."""
 
     def __init__(self, *args, secret_names=(), **kwargs):
@@ -119,7 +121,8 @@ class _EnvOffArgv:
             if flag not in ("-e", "--env") or at is None:
                 continue
             name, eq, value = command[at][len(prefix):].partition("=")
-            if eq and (name in self._secret_names or is_sensitive_env_key(name)):
+            if eq and (name in self._secret_names or is_sensitive_env_key(name)
+                       or _INSTRUCTION.fullmatch(name)):
                 values[name], command[at] = value, prefix + name
         token = _EXEC_ENV.set(values)  # per task: concurrent execs keep their own
         try:
@@ -169,7 +172,7 @@ class EgressProbeFailed(InfraError):
 
 
 class EgressProbe:
-    """Harbor 0.25 runs a container of `_EGRESS_CONTROL_KERNEL_PROBE_IMAGE` when it builds the
+    """Harbor 0.27 runs a container of `_EGRESS_CONTROL_KERNEL_PROBE_IMAGE` when it builds the
     environment of a task with a non-public network policy (allowlist, no network), caches the
     answer for the process (`functools.cache`) and takes any failure, a pull that timed out on a
     busy node included, for a kernel without egress control. Every such Trial on the worker then
@@ -341,7 +344,7 @@ class Docker(_RetryTransfer, EgressProbe, _EnvOffArgv, DockerEnvironment):
 
 
 class Podman(_RetryTransfer, EgressProbe, _EnvOffArgv, PodmanEnvironment):
-    """Harbor 0.25's docker environment runs `compose exec` with no TTY flag (every agent and
+    """Harbor 0.27's docker environment runs `compose exec` with no TTY flag (every agent and
     verifier command) and expects no pseudo-TTY, as docker compose does when its stdin is not a
     terminal; podman-compose 1.5 allocates one unless it gets `-T`, and the TTY's CRLF line ends
     break Harbor's parsing of the output (Codex's `CODEX_RUNTIME_ID` line). So an exec with no
@@ -383,7 +386,8 @@ def sandbox_name(session_id: str, image: str) -> str:
 
 
 class HFSandbox(_RetryTransfer, hf_sandbox.HFSandboxEnvironment):
-    """Harbor 0.25.0 with Legion's billing namespace, worker token and static egress policy."""
+    """Harbor 0.27.0 with Legion's worker token and static egress policy (the billing namespace
+    is Harbor's `namespace` option)."""
 
     @property
     def capabilities(self) -> EnvironmentCapabilities:
@@ -398,10 +402,6 @@ class HFSandbox(_RetryTransfer, hf_sandbox.HFSandboxEnvironment):
             network_allowlist_ipv6_cidrs=True,
             dynamic_network_policy=False,
         )
-
-    def __init__(self, *args, namespace: str | None = None, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._namespace = namespace
 
     async def start(self, force_build: bool) -> None:
         image = self.task_env_config.docker_image
@@ -426,8 +426,8 @@ class HFSandbox(_RetryTransfer, hf_sandbox.HFSandboxEnvironment):
             flavor=self._flavor,
             network=network,
             idle_timeout=self._idle_timeout,
-            forward_hf_token=self._forward_hf_token,
             namespace=self._namespace,
+            forward_hf_token=self._forward_hf_token,
             labels={"name": sandbox_name(self.session_id, image)},
             token=secret_env().get("HF_TOKEN") or None,
         )
@@ -483,20 +483,8 @@ class HFSandbox(_RetryTransfer, hf_sandbox.HFSandboxEnvironment):
                                f"{result.stderr or result.stdout}")
 
 
-_E2B_BUILDS = collections.defaultdict(asyncio.Lock)  # template -> lock, in this worker
-
-
 class E2B(_RetryTransfer, e2b.E2BEnvironment):
-    """Harbor 0.25.0's E2B, whose Trials of one task build its template once. Each Trial that
-    finds no template builds it, and E2B cancels a build when another of the same template
-    starts ("build was cancelled"); a sandbox started before the build ends gets a 404."""
-    async def start(self, force_build: bool) -> None:
-        # shortcut: one worker's Trials wait for each other; workers that start one new task's
-        # Trials at once still race (prebuild the template, or lock on E2B, if that matters)
-        async with _E2B_BUILDS[self._template_name]:
-            if force_build or not await self._does_template_exist():
-                await self._create_template()
-        await super().start(force_build=False)
+    """Harbor 0.27's E2B, which builds a template once per process itself."""
 
 
 ENGINES = {"docker": Docker, "podman": Podman}  # backend -> the class, on a local engine
