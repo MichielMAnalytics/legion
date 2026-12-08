@@ -13,6 +13,10 @@ inference:
   urls: ${SERVER_URL:-http://localhost:8000/v1}
   api_key_env: ${INFERENCE_API_KEY_ENV:-}
   reasoning_effort: 'off'
+  # Qwen3.5-9B model card's non-thinking preset for reasoning tasks (the repo has no generation_config.json)
+  temperature: 1.0
+  top_p: 1.0
+  top_k: 40
 task:
   repo: HuggingFaceSwarms/s3-maze
   selector: maze-t01  # maze-t01 through maze-t32
