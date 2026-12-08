@@ -151,7 +151,7 @@ async def _done():
 def test_the_copied_start_matches_the_pinned_harbor():
     """HFSandbox.start is Harbor 0.25.0's, copied: a Harbor upgrade must re-copy it (and check
     that _EnvOffArgv still sees `compose exec -e NAME=value`, and whether Podman still needs
-    `--no-TTY` rewritten). legion.harbor.verifier relies on Harbor's Verifier.verify merging
+    `--no-TTY` rewritten and `-T` added). legion.harbor.verifier relies on Harbor's Verifier.verify merging
     `[verifier.env]` and resolving it through harbor.verifier.verifier.resolve_env_vars (which it
     makes a no-op inside its verify) as 0.25.0 does, and on its factory dropping
     `skip_tests_upload`. HFSandbox.exec relies on Harbor's ignoring `user` (and
@@ -202,12 +202,21 @@ async def test_no_secret_value_in_any_argv(monkeypatch, tmp_path, backend):
                                        "VERIFIER_API_KEY": "s3cret-d"}, user="agent"),
         env.exec("true", env={"HF_TOKEN": "s3cret-b"}, cwd="/app"))
     await env._run_docker_compose_command(["ps"])
-    (a, env_a), (b, env_b), (ps, env_ps) = runs
+    # other flags before `-e` (podman's `-T`, Harbor's `--no-TTY`) and `--env=` keep it off too
+    await env._run_docker_compose_command(
+        ["exec", "--no-TTY", "-w", "/app", "-e", "OPENAI_API_KEY=s3cret-e",
+         "--env=HF_TOKEN=s3cret-f", "main", "sh", "-c", "echo -e X=s3cret-g"])
+    (a, env_a), (b, env_b), (ps, env_ps), (c, env_c) = runs
     for argv in (a, b, ps):
         assert not any("s3cret" in arg for arg in argv), argv
-    assert a[a.index("exec"):][:15] == ("exec", "-e", "HF_TOKEN", "-e", "PLAIN", "-e",
-                                        "PATH=/t/bin", "-e", "STORAGE_DRIVER=vfs", "-e",
-                                        "DOCKER_TOKEN", "-e", "VERIFIER_API_KEY", "-u", "agent")
+    tty = ("-T",) if backend == "podman" else ()  # podman-compose: no pseudo-TTY
+    assert a[a.index("exec"):][:15 + len(tty)] == (
+        "exec", *tty, "-e", "HF_TOKEN", "-e", "PLAIN", "-e", "PATH=/t/bin", "-e",
+        "STORAGE_DRIVER=vfs", "-e", "DOCKER_TOKEN", "-e", "VERIFIER_API_KEY", "-u", "agent")
+    assert c[c.index("exec"):] == (
+        "exec", "-T" if backend == "podman" else "--no-TTY", "-w", "/app", "-e",
+        "OPENAI_API_KEY", "--env=HF_TOKEN", "main", "sh", "-c", "echo -e X=s3cret-g")
+    assert (env_c["OPENAI_API_KEY"], env_c["HF_TOKEN"]) == ("s3cret-e", "s3cret-f")
     assert (env_a["HF_TOKEN"], env_a["PLAIN"], env_b["HF_TOKEN"]) == ("s3cret-a", "x=1", "s3cret-b")
     # only the agent's own names move: a task's PATH or STORAGE_DRIVER never steers the host
     assert env_a.get("PATH") != "/t/bin" and "STORAGE_DRIVER" not in env_a
@@ -247,6 +256,28 @@ async def test_network_policy_exec_flag(monkeypatch, tmp_path, backend, flag, st
         assert list(services) == ["harbor-docker-egress-control-sidecar"]
 
 
+@pytest.mark.parametrize(("command", "expected"), [
+    # Harbor's agent and verifier exec: no TTY flag, so `-T`; the container's own flags stay
+    (["-w", "/app", "-u", "1000", "main", "ls", "-t"],
+     ["-T", "-w", "/app", "-u", "1000", "main", "ls", "-t"]),
+    (["--", "main", "ls", "-t"], ["-T", "--", "main", "ls", "-t"]),
+    (["--user", "-t", "main", "true"], ["-T", "--user", "-t", "main", "true"]),  # a value
+    (["--no-TTY", "main", "true"], ["-T", "main", "true"]),  # podman-compose rejects --no-TTY
+    (["-T", "main", "true"], ["-T", "main", "true"]),
+    (["-t", "main", "bash"], ["-t", "main", "bash"]),  # a TTY asked for is kept
+    (["--tty", "main", "bash"], ["--tty", "main", "bash"]),
+    (["-it", "main", "bash"], ["-it", "main", "bash"]),
+], ids=["harbor", "dashdash", "flag-value", "no-TTY", "T", "t", "tty", "it"])
+async def test_podman_exec_gets_no_pseudo_tty(monkeypatch, tmp_path, command, expected):
+    """podman-compose 1.5 allocates a pseudo-TTY for `exec` unless it gets `-T` (docker compose
+    does not when its stdin is not a terminal), and its CRLF line ends break Harbor's parsing of
+    an agent's output (Codex's `CODEX_RUNTIME_ID` line): an exec with no TTY flag gets `-T`."""
+    runs, env = compose(monkeypatch, tmp_path, "podman", [])
+    await env._run_docker_compose_command(["exec", *command])
+    (argv, _), = runs
+    assert list(argv[argv.index("exec") + 1:]) == expected
+
+
 async def test_a_bare_exec_secret_interpolates_in_podman_compose(monkeypatch, tmp_path):
     """podman-compose 1.5 (the real provider, on a fake `podman` engine) gets the agent's
     secret as a bare `--env HF_TOKEN`, its value in the environment: a task compose file's
@@ -283,6 +314,7 @@ async def test_a_bare_exec_secret_interpolates_in_podman_compose(monkeypatch, tm
     (exec_argv,) = [line for line in log.read_text().splitlines() if line.startswith("exec ")]
     assert "--env TOKEN=s3cret " in exec_argv  # the compose file, interpolated
     assert "--env HF_TOKEN " in exec_argv and "HF_TOKEN=" not in exec_argv
+    assert "--tty" not in exec_argv.split()  # no pseudo-TTY: Harbor's output keeps its LF ends
 
 
 @pytest.mark.parametrize(("caller_value", "expected"), [(None, "1"), ("0", "0")])

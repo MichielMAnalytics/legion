@@ -48,6 +48,44 @@ _PROBE_LOCK = threading.Lock()
 _EGRESS_OK: set[type] = set()
 
 
+# `compose exec`'s flags that take a value (docker compose's and podman-compose 1.5's), and
+# those that set its pseudo-TTY (`-t`/`--tty`: docker compose's, to ask for one)
+_EXEC_VALUE_FLAGS = frozenset({"-e", "--env", "-w", "--workdir", "-u", "--user", "--index"})
+_EXEC_TTY_FLAGS = frozenset({"-T", "--no-TTY", "-t", "--tty"})
+
+
+def _exec_flags(command):
+    """The flags of a `compose exec` argv (`command[0] == "exec"`) before its service (or a `--`
+    before it). Each flag: (its index, its name, the index of its value or None, the prefix
+    before the value in that argument): `-e NAME=v` is (i, "-e", i + 1, ""), `--env=NAME=v`
+    (i, "--env", i, "--env="), `-eNAME=v` (i, "-e", i, "-e"). The command run in the container,
+    after the service, is never read."""
+    flags, i = [], 1
+    while i < len(command) and command[i].startswith("-") and command[i] != "--":
+        arg = command[i]
+        if arg in _EXEC_VALUE_FLAGS:
+            flags.append((i, arg, i + 1 if i + 1 < len(command) else None, ""))
+            i += 2
+            continue
+        name, eq, _ = arg.partition("=")
+        if arg.startswith("--") and eq and name in _EXEC_VALUE_FLAGS:
+            flags.append((i, name, i, name + "="))
+        elif not arg.startswith("--") and len(arg) > 2 and arg[:2] in _EXEC_VALUE_FLAGS:
+            flags.append((i, arg[:2], i, arg[:2]))
+        else:
+            flags.append((i, name, None, None))
+        i += 1
+    return flags
+
+
+def _sets_tty(flag):
+    """Whether an exec flag says whether to allocate a pseudo-TTY: one of _EXEC_TTY_FLAGS, or
+    a bundle of boolean short flags that holds one (`-iT`, `-it`)."""
+    return flag in _EXEC_TTY_FLAGS or (
+        not flag.startswith("--") and set(flag[1:]) <= set("dit") | {"T"}
+        and bool(set(flag[1:]) & {"t", "T"}))
+
+
 class _EnvOffArgv:
     """Harbor's `compose exec -e NAME=value` (the agent's env: the inference key, resource
     tokens) puts the value in an argv every user of the node reads (`ps`). For the agent's env
@@ -73,13 +111,13 @@ class _EnvOffArgv:
             return await self._with_registry_auth(token, command, *args, **kwargs)
         if command[:1] != ["exec"]:
             return await super()._run_docker_compose_command(command, *args, **kwargs)
-        command, values, i = list(command), {}, 1
-        while i + 1 < len(command) and command[i] in ("-w", "-e", "-u"):  # flags, then service
-            name, eq, value = command[i + 1].partition("=")
-            if command[i] == "-e" and eq and (name in self._secret_names
-                                              or is_sensitive_env_key(name)):
-                values[name], command[i + 1] = value, name
-            i += 2
+        command, values = list(command), {}
+        for _, flag, at, prefix in _exec_flags(command):  # whatever other flags come first
+            if flag not in ("-e", "--env") or at is None:
+                continue
+            name, eq, value = command[at][len(prefix):].partition("=")
+            if eq and (name in self._secret_names or is_sensitive_env_key(name)):
+                values[name], command[at] = value, prefix + name
         token = _EXEC_ENV.set(values)  # per task: concurrent execs keep their own
         try:
             return await super()._run_docker_compose_command(command, *args, **kwargs)
@@ -266,10 +304,14 @@ class Docker(EgressProbe, _EnvOffArgv, DockerEnvironment):
 
 
 class Podman(EgressProbe, _EnvOffArgv, PodmanEnvironment):
-    """Harbor 0.25's docker environment runs `compose exec --no-TTY` (the egress sidecar's
-    `network-policy` call, for a task with a non-public network policy), which podman-compose
-    rejects (it knows only `-T`), so such a task failed at start. Its exec gets `-T` instead,
-    in the flags before the service only: the command run in the container is left alone.
+    """Harbor 0.25's docker environment runs `compose exec` with no TTY flag (every agent and
+    verifier command) and expects no pseudo-TTY, as docker compose does when its stdin is not a
+    terminal; podman-compose 1.5 allocates one unless it gets `-T`, and the TTY's CRLF line ends
+    break Harbor's parsing of the output (Codex's `CODEX_RUNTIME_ID` line). So an exec with no
+    TTY flag gets `-T`. Harbor's `--no-TTY` (the egress sidecar's `network-policy` call, for a
+    task with a non-public network policy), which podman-compose rejects (it knows only `-T`),
+    becomes `-T`. Only the flags before the service are read or changed: the command run in the
+    container is left alone, and an explicit `-t`/`--tty` is kept.
 
     When Harbor picked the podman-compose 1.x dialect (`podman compose` running podman-compose,
     or podman-compose alone), compose runs as legion.harbor.podman_compose: legion's pinned
@@ -287,11 +329,13 @@ class Podman(EgressProbe, _EnvOffArgv, PodmanEnvironment):
 
     async def _run_docker_compose_command(self, command, *args, **kwargs):
         if command[:1] == ["exec"]:
-            command, i = list(command), 1
-            while i < len(command) and command[i].startswith("-"):  # flags, then service
-                if command[i] == "--no-TTY":
+            command = list(command)
+            flags = _exec_flags(command)
+            for i, flag, _, _ in flags:
+                if flag == "--no-TTY":
                     command[i] = "-T"
-                i += 2 if command[i] in ("-w", "-e", "-u") else 1
+            if not any(_sets_tty(flag) for _, flag, at, _ in flags if at is None):
+                command.insert(1, "-T")
         return await super()._run_docker_compose_command(command, *args, **kwargs)
 
 
