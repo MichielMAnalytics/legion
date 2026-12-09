@@ -5,6 +5,7 @@ folders are refused, and `legion init` warns of them and writes the compiled sec
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ from pathlib import Path
 from textwrap import dedent
 
 import pytest
+import yaml
 from harbor.models.task.id import GitTaskId
 from typer.testing import CliRunner
 
@@ -23,6 +25,7 @@ from legion.harbor.config import Config
 from legion.harbor.spec import Spec
 from legion.models import Inference, load_spec_yaml
 from legion.ops import UNENFORCED, SpecError, check_spec, read_spec
+from legion.tools.loader import check_args
 
 EXPERIMENTS = Path(__file__).parents[2] / "experiments"
 FIXTURES = Path(__file__).parents[1] / "fixtures"
@@ -69,7 +72,7 @@ def pins(monkeypatch):
 
     async def resolve(settings):
         task = GitTaskId(git_url="https://example.com/tasks.git",
-                         git_commit_id=pins[settings.revision], path="regex-log")
+                         git_commit_id=pins[settings.revision], path=settings.selector)
         return sources.ResolvedTask(task, "d" * 40, "terminal-bench-2.1@2.1.0")
 
     monkeypatch.setattr(sources, "resolve_task", resolve)
@@ -207,16 +210,57 @@ def test_the_pybot_spec_compiles(monkeypatch, pins):
     assert names[0] == "agent-001" and len(names) == 10
 
 
-def test_the_antbench_spec_compiles(monkeypatch, pins):
-    """The launcher compiles it; the world job's env launcher reads its block and roster."""
-    env = {"BUCKET_ID": "ns/runs", "ANTBENCH_TASK_REPO": "ns/tasks",
-           "ANTBENCH_TASK_REVISION": "c" * 40}
-    swarm = experiment_spec(monkeypatch, pins, "antbench/team.yaml", "c" * 40, env)
+def test_the_antbench_spec_compiles(tmp_path, monkeypatch, pins):
+    """The launcher compiles it with each of README.md's levels; the world job's env launcher
+    reads its block and roster, and README.md's binary advertise route."""
+    folder = EXPERIMENTS / "antbench"
+    spec_file, readme = folder / "team.yaml", (folder / "README.md").read_text()
+    rev = load_spec_yaml(spec_file.read_text())["task"]["revision"]
+    swarm = experiment_spec(monkeypatch, pins, "antbench/team.yaml", rev, {"BUCKET_ID": "ns/runs"})
+    cells = [[c.strip(" `") for c in line.strip("|").split("|")] for line in readme.splitlines()
+             if re.match(r"\| [123] \|", line) or "(the spec's)" in line]
+    budgets, levels = cells[3][1:], cells[:3]  # the level table, then the spec model's budgets
+    for (_, task, _, goal, until, timeout, hours), budget in zip(levels, budgets, strict=True):
+        env = {"BUCKET_ID": "ns/runs", "ANTBENCH_TASK": task.replace("<seed>", "881"),
+               "ANTBENCH_GOAL": goal, "LOOP_UNTIL": until, "RUN_TIMEOUT": timeout,
+               "TRIAL_HOURS": hours, "BUDGET_USD": budget}
+        s = experiment_spec(monkeypatch, pins, "antbench/team.yaml", rev, env)
+        h = s.types["agent"].harbor
+        assert h.task["task"]["path"] == env["ANTBENCH_TASK"]
+        assert h.resources["world"]["env"]["description"] == (
+            f"You control one ant of a team that must {goal} together.")
+        assert (s.types["agent"].loop.while_.until, h.config["limits"]["trial_hours"],
+                s.limits.budget_usd) == (until, float(hours), float(budget))
+        # the compile checked it outlasts the loop; the launcher sizes the jobs from it
+        assert Spec.load(spec_file, env=env).limits.run_timeout_seconds == float(timeout)
     ts = swarm.types["agent"]
-    assert {"E2B_API_KEY", "ANTBENCH_ENV_SECRET"} <= set(ts.secrets)
-    config, _ = env_world.load(EXPERIMENTS / "antbench" / "team.yaml", {})
+    assert "ANTBENCH_ENV_SECRET" in ts.secrets
+    config, _ = env_world.load(spec_file, {})
     # the worker expands the prefix: HF Jobs sets it only inside the network group
     assert config.upstream == "http://${HF_NETWORK_GROUP_PREFIX}antbench:8000"
+    # comms none: AntBench's three tools (text or binary add advertise, README.md)
+    assert list(config.tools) == ["observe", "ready", "action"]
+    action = config.tools["action"].parameters
+    move = {"run_id": "r", "action_seq": 1, "direction": [1, 0], "mode": "lift"}
+    assert check_args(action, move) is None
+    assert "must be one of" in check_args(action, {**move, "direction": [2, 0]})
+    # binary comms as README.md says: its snippets, named by their first comment line
+    snippets = dict(part.split("\n", 1) for fence in re.findall(r"```yaml\n(.*?)```", readme,
+                                                                re.DOTALL)
+                    for part in re.split(r"^# ", fence, flags=re.MULTILINE)[1:])
+    route = load_spec_yaml(snippets["text or binary: under resources.world.env.tools"])
+    route["advertise"]["parameters"]["properties"].update(
+        load_spec_yaml(snippets["binary: advertise's advertisement"]))
+    data = load_spec_yaml(spec_file.read_text())
+    data["resources"]["world"]["env"]["tools"].update(route)
+    (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data, sort_keys=False))
+    experiment_spec(monkeypatch, pins, tmp_path / "spec.yaml", rev, {"BUCKET_ID": "ns/runs"})
+    advertise = env_world.load(tmp_path / "spec.yaml", {})[0].tools["advertise"]
+    assert (advertise.method, advertise.path) == ("POST", "/v1/advertise")
+    signal = {"run_id": "r", "signal_seq": 1, "advertisement": 0}
+    assert check_args(advertise.parameters, signal) is None
+    assert check_args(advertise.parameters, {**signal, "advertisement": 1}) is None
+    assert "must be one of" in check_args(advertise.parameters, {**signal, "advertisement": 2})
 
 
 def test_links_in_the_shipped_folders_and_init(tmp_path, pins):

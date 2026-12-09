@@ -1,53 +1,54 @@
-# Ten agents each control one ant of an AntBench world, on HF Jobs: each agent a Trial of the task
-# antbench-ant (task/) in its own E2B sandbox. AntBench runs in one trusted job you start first,
-# in the run's network group; agents reach it through the world.* tools via the worker's gateway,
-# which adds each ant's credential, and talk only through AntBench's text signals. Needs, cost,
-# launch: README.md.
+# Ten agents each control one ant of an AntBench game, on HF Jobs: each agent a Trial of an
+# AntBench team task (one of the dataset's 18, task.selector) in its own HF Sandbox. The AntBench
+# world runs in one trusted job you start first, in the run's network group; agents reach it
+# through the world.* tools via the worker's gateway, which adds each ant's credential. The
+# score is the world's result.json, not a per-agent reward. Needs, cost, launch: README.md.
 # `legion init` writes every ${VAR} below into run.env.
 name: antbench-1
-bucket_id: ${BUCKET_ID}                              # <namespace>/<name>: the world job mounts it too
+bucket_id: ${BUCKET_ID}                              # <namespace>/<name>: the world job saves the result there
 compute: hf-jobs
 harness: pi
 naming: consecutive-id                               # agent-00K plays ant K-1 (the world's seats)
 model: deepseek-ai/DeepSeek-V4.1-Flash-1017
-# [input, output, cached] USD per 1M tokens (router fireworks-ai, input/output as on 2026-11-26):
-# re-read the router's /v1/models before a run, Harbor reports no cost for router models
-pricing: [0.30, 1.20, 0.30]
+# [input, output, cached] USD per 1M tokens (router fireworks-ai, as on 2026-12-02): re-read the
+# router's /v1/models (input_cache_read is the cached rate) before a run, Harbor reports no cost
+# for router models
+pricing: [0.15, 0.60, 0.003]
 inference:
   hf_router:
     provider: fireworks-ai
   api_key_env: HF_INFERENCE_TOKEN             # inference only: never the workers' HF_TOKEN
   reasoning_effort: medium
 task:
-  repo: ${ANTBENCH_TASK_REPO}   # task/ uploaded there (README.md)
-  selector: antbench-ant
-  revision: '${ANTBENCH_TASK_REVISION}'       # that upload's commit SHA
+  repo: HuggingFaceSwarms/antbench          # tasks/<task> and world/
+  selector: ${ANTBENCH_TASK:-antbench-ant}    # the world job plays the same task (README.md)
+  revision: 'e233f98d7c6bdb1122e31578f9784d5f076968c5'   # the only pin (README.md, the test read it)
 agents:
-  count: 10                                   # AntBench gets one ant per agent (world-job.sh)
+  count: 10                                   # the world gets one ant per agent; half of them lift
 resources:
   gateway: {}                                 # sandboxes hold only a gateway token, never a key
   world:
     transport: gateway
-    env:                                      # the world job (world-job.sh) reads it from this file too
+    env:                                      # the world job's launcher reads it from this file too
       name: ant-transport
-      description: You control one ant of a team that must carry a load past two walls together.
+      description: You control one ant of a team that must ${ANTBENCH_GOAL:-carry a load past two walls} together.
       upstream: 'http://$${HF_NETWORK_GROUP_PREFIX}antbench:8000'   # the world job, in the group
       secret_env: ANTBENCH_ENV_SECRET         # seeds every ant's credential; a new one per run
       credential_env: 'ANT_TOKEN_{seat}'      # AntBench reads ant i's credential from ANT_TOKEN_i
       headers:
         Authorization: Bearer {credential}
-      tools:
+      tools:                                  # AntBench's local-tools.json, word for word
         observe:
           method: GET
           path: /v1/observe
           query: [run_id, after_seq, limit]
           read_only: true
           description: >-
-            Your ant's latest sampled observation, with the episode's run_id, phase (waiting,
-            running, done), your current command and timing. With no arguments: the latest
-            sample. With run_id and after_seq (-1 at first, then the answer's next_cursor):
-            your own samples since then, up to limit (1-128, default 32); gap=true means
-            samples were lost.
+            Read your own local body-frame observation and optional recorded history. No
+            compass, absolute heading, map or global goal vector. Rays have range 1.6 and stop
+            at the first solid object; nearby ant offsets and headings are relative. Boulder
+            rays may also show visible target paint. History uses the sample-time body axes.
+            limit is 1–128. after_seq requires run_id.
           parameters:
             type: object
             properties:
@@ -55,30 +56,36 @@ resources:
                 type: string
               after_seq:
                 type: integer
+                minimum: -1
               limit:
                 type: integer
+                minimum: 1
+                maximum: 128
+            required: []
+            additionalProperties: false
         ready:
           method: POST
           path: /v1/ready
-          description: Say your ant is ready. The world's clock starts once every ant is.
+          description: >-
+            Mark your own ant ready for this episode. The independent clock starts once all
+            ants are ready.
           parameters:
             type: object
             properties:
               run_id:
                 type: string
             required: [run_id]
+            additionalProperties: false
         action:
           method: POST
           path: /v1/action
           description: >-
-            Replace your ant's command; it holds until you replace it. direction is a compass
-            direction [x, y], x toward east and y to the left of east, each -1, 0 or 1: [1, 0]
-            is east whichever way the ant faces (observations are in the ant's own frame, and
-            compass_goal shows east there); [0, 0] commands no force (an attached ant still supports
-            the load and moves with it). mode walk moves (and lets go of the load),
-            lift attaches to the load within reach and carries, push pushes on contact.
-            action_seq must grow with every new command (1, 2, ...); retry a failed call with the
-            same one. accepted means queued: it applies at the next world tick.
+            Replace your persistent command. direction is BODY RELATIVE: x forward, y left;
+            components -1,0,1, diagonals normalized, [0,0] zero force. Body axes freeze at the
+            tick applying this command and its direction is held until replacement. walk
+            releases, lift attaches/supports, push only pushes. accepted means queued. Increase
+            action_seq for new commands; retry with identical sequence and content. After
+            restart continue above observe.command.accepted_seq.
           parameters:
             type: object
             properties:
@@ -86,49 +93,40 @@ resources:
                 type: string
               action_seq:
                 type: integer
+                minimum: 1
               direction:
                 type: array
                 items:
                   type: integer
+                  enum: [-1, 0, 1]
+                minItems: 2
+                maxItems: 2
               mode:
                 type: string
                 enum: [walk, lift, push]
             required: [run_id, action_seq, direction, mode]
-        advertise:
-          method: POST
-          path: /v1/advertise
-          description: >-
-            Show a short text (up to 256 characters) to the ants near you, in their
-            observations, until you replace it; an empty text clears it. signal_seq must grow
-            with every new text (1, 2, ...); retry a failed call with the same one.
-          parameters:
-            type: object
-            properties:
-              run_id:
-                type: string
-              signal_seq:
-                type: integer
-              advertisement:
-                type: string
-            required: [run_id, signal_seq, advertisement]
+            additionalProperties: false
+        # comms none (the tasks' default): no advertise. Text, binary or a board: README.md
 tools:
   - world.*
 environment:
-  backend: e2b                                # billed to E2B_API_KEY's account
+  backend: hf-sandbox
+  flavor: cpu-basic                           # each sandbox's; its idle timeout is turn_timeout + 60 s
 workers:
-  agents_per_worker: 10                       # one worker: it builds the sandbox template once
+  agents_per_worker: 10                       # one worker
   flavor: cpu-basic
-  turn_timeout: 30m
+  turn_timeout: 30m                           # a longer turn ends; the loop's next round goes on
 loop:
   prompt: >-
     Keep controlling your ant until observe says done. If it already says done, reply with one
     line and stop.
   every: turn_end
   while:
-    until: 45m
-    max_rounds: 8                             # rounds after done cost tokens: tune after a first run
+    until: ${LOOP_UNTIL:-75m}                 # from launch: 75m for levels 1-2, 105m for 3
+    max_rounds: 8                             # loop prompts per agent (mid-game restarts too);
+                                              # after done each is a one-line turn
 limits:
-  run_timeout_seconds: 3600
-  agent_max_turns: 300                        # per round: one game is ~7 min of world time
-  budget_usd: 50                              # the whole run (README.md, "Cost")
-  trial_hours: 1
+  run_timeout_seconds: ${RUN_TIMEOUT:-6000}  # 6000 for levels 1-2, 7800 for 3
+  agent_max_turns: 300                        # per round
+  budget_usd: ${BUDGET_USD:-30}               # the whole run, per level and model (README.md)
+  trial_hours: ${TRIAL_HOURS:-1}              # 1 for levels 1-2, 2 for 3

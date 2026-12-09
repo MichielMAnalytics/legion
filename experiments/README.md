@@ -3,7 +3,7 @@
 Each folder is one swarm: one or more specs (plus their prompts) and, for most, a README with what it
 needs, what it costs and how to launch it.
 
-- [antbench](antbench/README.md): ten agents each steer one ant of a real-time AntBench world, in E2B sandboxes, on HF Jobs.
+- [antbench](antbench/README.md): ten agents each steer one ant of a real-time AntBench game, in HF Sandboxes, on HF Jobs.
 - [aops-math](aops-math/README.md): parallel agents with a selector, a serial agent, and a team solve AoPS competition problems; a verifier grades each answer exactly, with an LLM judge for structured answers the exact grader rejects.
 - [cib](cib/README.md): one agent evaluated as a teammate on the Collaborative Intelligence Benchmark.
 - [escape-room](escape-room/README.md): serial, independent parallel and team evaluation across 45 AgentEscapeBench rooms.
