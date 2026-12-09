@@ -65,6 +65,7 @@ from legion.worker.harbor import (
     results_dir,
     secret_values,
     trial_secrets,
+    workspace_dump,
 )
 from legion.worker.sync import PART_SUFFIX
 
@@ -184,7 +185,8 @@ class HarborAdapter:
     def _keep_result(self) -> None:
         """Keep the Trial as Harbor wrote it, in the synced harness home (`results/<trial>/`, so
         `harbor view` reads it from the bucket): result.json and config.json, the ATIF
-        agent/trajectory.json, verifier/ and artifacts/ (a multi-step Trial's under steps/), with
+        agent/trajectory.json, verifier/ and artifacts/ (a multi-step Trial's under steps/;
+        without Harbor's /workspace copy, workspace_dump, but for the selector's files there), with
         every form of every secret this worker holds replaced (secrets(), scrub). Harbor's own
         result.json and config.json are kept, or the in-memory ones when Harbor wrote none or an
         unreadable one; their secret env values become REDACTED, never Harbor's partial masks.
@@ -198,8 +200,9 @@ class HarborAdapter:
         old = None
         try:
             forms = secret_forms(self.secrets())
+            keep = self.spec.harbor.keep_artifacts if self.spec.harbor else []
             keep_redacted(trial.config.trials_dir / trial.config.trial_name, staging,
-                          TRIAL_VIEW, forms)
+                          TRIAL_VIEW, forms, skip=lambda rel: workspace_dump(rel, keep))
             for name, model in (("config.json", trial.config), ("result.json", self.result)):
                 path, data = staging / name, None
                 if path.is_file():

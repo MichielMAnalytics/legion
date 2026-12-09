@@ -5,7 +5,8 @@ One Harbor job per run (a sweep attempt), one Harbor trial folder per agent Tria
     <out>/<job>/config.json, result.json         Harbor's JobConfig and JobResult
     <out>/<job>/<trial>/result.json, config.json  Harbor's TrialResult and TrialConfig
     <out>/<job>/<trial>/agent/trajectory.json     ATIF; agent/pi/sessions/ (raw, latest Trial)
-    <out>/<job>/<trial>/verifier/, artifacts/     as Harbor wrote them (or under steps/<name>/)
+    <out>/<job>/<trial>/verifier/, artifacts/     as Harbor wrote them (or under steps/<name>/),
+                                                  without artifacts/workspace/ (workspace_dump)
     <out>/<job>/<trial>/artifacts/legion/         run.json, prompts.md, events.jsonl, board.*
     <out>/<job>/latency.json                     the run's derived latency (legion.latency)
     <out>/<job>/latency.jsonl                    every agent's summary for it, one after another
@@ -76,8 +77,9 @@ from legion.redact import (
     secret_forms,
 )
 from legion.registry import load
+from legion.selector_config import from_run, from_types, workspace_artifacts
 from legion.specrender import substitute
-from legion.worker.harbor import redact_env, secret_values
+from legion.worker.harbor import redact_env, secret_values, workspace_dump
 from legion.worker.sync import HubBucketStore, download_resilient, parse_bucket
 
 log = logging.getLogger(__name__)
@@ -217,12 +219,16 @@ def put_or_drop(path: Path, data: Path, secrets: Secrets) -> None:
         log.warning("not exported: %s", e)
 
 
-def copy_tree(src: Path, dest: Path, secrets: Secrets) -> None:
+def copy_tree(src: Path, dest: Path, secrets: Secrets,
+              skip: Callable[[Path], bool] | None = None) -> None:
     """Every regular file under `src` to the same place under `dest`, cleaned: never through a
-    symlink at any level, never from outside `src` (legion.redact.safe_files)."""
+    symlink at any level, never from outside `src` (legion.redact.safe_files), never one whose
+    path relative to `src` `skip` names."""
     if src.is_symlink() or not src.is_dir():
         return
     for path in safe_files(src, ["."]):
+        if skip is not None and skip(path.relative_to(src)):
+            continue
         try:
             put(dest / path.relative_to(src), path, secrets)
         except TooLarge as e:  # dropped from the export
@@ -320,24 +326,31 @@ class Bucket:
         return [n for n in names if fnmatch.fnmatch(n, pattern) and n not in NOT_RUNS
                 and NAME.fullmatch(n)]
 
-    def fetch(self, name: str, cache: Path, *, threads: int | None = None) -> Source:
-        """One run's bucket folder downloaded to `cache/<name>/` (without workdirs), with its
-        compiled spec from the controller's checkpoint."""
+    def fetch(self, name: str, cache: Path, *, threads: int | None = None,
+              keep: Sequence[str] = ()) -> Source:
+        """One run's bucket folder downloaded to `cache/<name>/` (without workdirs, nor Harbor's
+        /workspace copy in its Trials but for the selector's files there: those of the compiled
+        spec when the checkpoint has one, else `keep`), with its compiled spec from the
+        controller's checkpoint."""
         check_name(name)
         if name in NOT_RUNS:
             raise ValueError(f"{name}: legion's own folder, not a run")
         local, files = cache / name, []
+        spec = self.checkpoint_spec(name)
+        keep = selector_workspace(spec) if spec is not None else list(keep)
         for remote in self.store.list(f"{name}/"):
             rel = Path(remote)
-            if SKIP.search(remote) or rel.is_absolute() or ".." in rel.parts or not remote.startswith(
-                    f"{name}/"):
+            if rel.is_absolute() or ".." in rel.parts or not remote.startswith(f"{name}/"):
+                continue
+            if SKIP.search(remote) or (
+                    (inside := trial_path(rel)) is not None and workspace_dump(inside, keep)):
                 continue
             files.append((remote, cache / rel))
         _, failed = download_resilient(self.store, files, threads=threads)
         if failed:
             log.warning("%s: %d files not downloaded", name, len(failed))
         return Source(name, bucket=local if local.is_dir() else None,
-                      spec=self.checkpoint_spec(name) if files else None)
+                      spec=spec if files else None)
 
     def checkpoint_spec(self, name: str) -> dict | None:
         """The run's compiled spec, from `controller/<name>/state.db` (its `swarms` table only:
@@ -370,6 +383,66 @@ def fetch(url: str, cache: Path, token: str | None = None, *, exact: bool = Fals
     return parallel_map(lambda name: bucket.fetch(name, cache, threads=threads), names, workers)
 
 
+def trial_path(rel: Path) -> str | None:
+    """A bucket file's path in its Trial (`<swarm>/<type>/<agent>/harness/results/<trial>/...`);
+    None for a file outside a Trial."""
+    parts = rel.parts
+    return "/".join(parts[6:]) if len(parts) > 6 and parts[3:5] == ("harness", "results") else None
+
+
+def selector_workspace(spec: Mapping | None) -> list[str]:
+    """The files in Harbor's /workspace copy in a Trial that a spec's selector reads (a compiled
+    spec's or a staged one's `selector.artifact`: legion.selector_config.workspace_artifacts)."""
+    selector = (spec or {}).get("selector")
+    artifacts = selector.get("artifact") if isinstance(selector, Mapping) else None
+    return workspace_artifacts([a for a in artifacts if isinstance(a, str)]
+                               if isinstance(artifacts, list) else [])
+
+
+def workspace_keep(source: Source) -> list[str]:
+    """selector_workspace of the run's compiled spec whenever there is one, even without a
+    selector. Else, for a Slurm run whose controller left no checkpoint, of its staged
+    experiment/spec.yaml as the run resolved it: `${VAR}`s filled from its cluster.env then
+    run.env (run_env) or their `:-` defaults, nothing when its selector is not enabled (`enabled:
+    false`, also once filled), and an artifact whose variable is unset left out (logged)."""
+    if source.spec is not None or source.run_dir is None:
+        return selector_workspace(source.spec)
+    data: Any = None
+    if (path := safe_file(source.run_dir, "experiment/spec.yaml")) is not None:
+        with contextlib.suppress(OSError, yaml.YAMLError):  # legion.tracker reports it
+            data = load_spec_yaml(path.read_text())
+    block = data.get("selector") if isinstance(data, dict) else None
+    if not isinstance(block, dict):
+        return []
+    env = run_env(source.run_dir)
+    try:
+        enabled = substitute(block.get("enabled"), env)
+    except ValueError:  # an unset `${SELECT}`: the run could not have selected
+        return []
+    names = block.get("artifact") if enabled is True else None
+    artifacts = []
+    for name in names if isinstance(names, list) else []:
+        try:
+            value = substitute(name, env)
+        except ValueError as e:
+            log.warning("%s: selector.artifact %r: %s", source.run_dir, name,
+                        str(e).split(" (set them")[0])
+            continue
+        if isinstance(value, str):
+            artifacts.append(value)
+    return selector_workspace({"selector": {"artifact": artifacts}})
+
+
+def run_env(run_dir: Path) -> dict[str, str]:
+    """A Slurm run's env files as its staged spec is read: cluster.env, then run.env (later
+    wins). Nothing is read through a link."""
+    env: dict[str, str] = {}
+    for name in ("cluster.env", "run.env"):
+        if (path := safe_file(run_dir, name)) is not None:
+            env |= parse_env(path, strict=False)
+    return env
+
+
 def run_bucket(run_dir: Path) -> tuple[str, str]:
     """A Slurm run's (bucket_id, namespace): the bucket_id its staged experiment/spec.yaml gives,
     `${VAR}`s filled from its cluster.env then run.env (later wins, as legion.results reads the
@@ -380,10 +453,7 @@ def run_bucket(run_dir: Path) -> tuple[str, str]:
     a string, rather than export the run without its bucket side. Nothing is read through a link."""
     if safe_file(run_dir, "run.json") is not None and results._bundle(run_dir):
         return "", ""
-    env: dict[str, str] = {}
-    for name in ("cluster.env", "run.env"):  # later wins
-        if (path := safe_file(run_dir, name)) is not None:
-            env |= parse_env(path, strict=False)
+    env = run_env(run_dir)
     data: Any = None
     if (spec := safe_file(run_dir, "experiment/spec.yaml")) is not None:
         # unreadable: a failed attempt's spec, which legion.tracker reports on its own
@@ -432,7 +502,7 @@ def fetch_bucket_sides(sources: Sequence[Source], cache: Path, token: str | None
     threads = 1 if workers > 1 and len(wanted) > 1 else None
     fetched = parallel_map(
         lambda item: buckets[qualified[item[1].bucket_id, item[1].namespace]].fetch(
-            item[1].name, cache / str(item[0]), threads=threads),
+            item[1].name, cache / str(item[0]), threads=threads, keep=workspace_keep(item[1])),
         list(enumerate(wanted)), workers)
     for source, side in zip(wanted, fetched, strict=True):
         source.bucket, source.spec = side.bucket, side.spec
@@ -820,13 +890,11 @@ def _export_run(source: Source, out: Path, secrets: Secrets, *,
 def build_job(source: Source, run: results.RunResult | None, job: Path, name: str,
               secrets: Secrets, *, parallel_latency: bool = True,
               prefill_rate: float = latency.PREFILL_RATE, decode_rate: float = latency.DECODE_RATE) -> list[dict]:
-    # Imported here to avoid loading selector metadata when no export is requested.
-    from legion.selector_config import from_run, from_types
-
     local_doc = results._bundle(run.root) if run and run.compute == "local" else None
     if local_doc:
         source = replace(source, spec=local_doc["spec"])
     spec = source.spec or {}
+    keep = workspace_keep(source)
     mode = spec.get("mode") or (run.mode if run else None)
     race = bool(spec.get("stop_on_success") or (run and run.stop_on_success))
     planned = run.planned_agents if run else None
@@ -887,7 +955,7 @@ def build_job(source: Source, run: results.RunResult | None, job: Path, name: st
         for trial in sorted(names, key=trial_order):
             dest = job / trial
             for folder in agent.trials[trial]:
-                copy_tree(folder, dest, secrets)
+                copy_tree(folder, dest, secrets, skip=lambda rel: workspace_dump(rel, keep))
             result = harbor_result(dest, harness, model)
             if result is None:  # nothing Harbor can show: no half-written trial folder
                 shutil.rmtree(dest, ignore_errors=True)

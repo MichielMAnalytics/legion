@@ -200,6 +200,10 @@ selector:
   artifact: [/app/proof.md]    # optional: the candidate file to read
 ```
 
+A candidate file under `/workspace` is kept in the bucket and the export although the rest of
+Harbor's `/workspace` copy is not ([in the bucket](#in-the-bucket)); only the spec's
+`selector.artifact` does that, not a later `--selector-artifact`.
+
 `selector: {}` is refused with an error that asks for `selector.enabled`. With
 `enabled: false` the block is ignored, whatever else it sets, so the run has no selector and
 none of its requirements (two agents, one shared task, no `stop_on_success`, a remote run's
@@ -454,13 +458,22 @@ the bucket alone, without the Slurm run directory:
   agent/trajectory.json            the ATIF trajectory Harbor writes when the agent phase ends
   verifier/, artifacts/            the verifier's files (reward, grade, judgment, stdout) and the
                                    collected artifacts, such as app/answer.txt; a multi-step
-                                   Trial's are under steps/<name>/
+                                   Trial's are under steps/<name>/; not artifacts/workspace/
+                                   (below)
   success.json                     the success check's last answer, if any
 <bucket>/<swarm>/<type>/<agent>/harness/sessions/, latency.jsonl
                                    the harness's raw sessions and their latency summary
                                    (docs/export.md, "Derived latency")
 <bucket>/<swarm>/_workers/<worker>/resources/<name>/  the resources' exports (board.jsonl, channels.json)
 ```
+
+Harbor's copy of the task's `/workspace` is not kept: a Trial's `artifacts/workspace/` and a
+step's `steps/<name>/artifacts/workspace/` (a folder of that name elsewhere, such as under
+`verifier/`, is kept). A coding task's checkout there holds its build trees (Cargo's `target/`,
+`node_modules/`), often gigabytes, and the `local_repo` resource exports the repository itself as
+`program.tar` (under `_workers/`). A file there that the run's `selector.artifact` names
+(`/workspace/answer.txt`, or a step's `steps/check/artifacts/workspace/answer.txt`) is still
+kept, so the controller's selector can read it; `legion export` leaves out the same files.
 
 The worker writes a Trial's folder when it closes the Trial after its verifier ran (drain,
 unassign). A preempted or cancelled Trial, and an agent's earlier Trials that rolled over

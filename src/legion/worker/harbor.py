@@ -57,6 +57,7 @@ from legion.redact import (
     write_scrubbed,
 )
 from legion.secrets_file import exposed, file_secrets, secret_env
+from legion.selector_config import WORKSPACE
 
 log = logging.getLogger(__name__)
 
@@ -184,11 +185,28 @@ def provider_secrets(*objects: Any) -> set[str]:
     return {v for v in found if len(v) >= MIN_SECRET}
 
 
+def workspace_dump(path: str | Path, keep: Iterable[str] = ()) -> bool:
+    """Whether `path`, a file's path relative to its Trial, is in Harbor's copy of the task's
+    /workspace: the Trial's `artifacts/workspace/` or a step's
+    (`steps/<name>/artifacts/workspace/`), which neither the bucket nor `legion export` keeps. A
+    coding task's checkout there, with its build trees (Cargo's target/, node_modules/), can be
+    gigabytes, and the repo itself is `local_repo`'s program.tar. Not for a file at or under one
+    of `keep` (legion.selector_config.workspace_artifacts), compared as the selector reads it:
+    with the file's Trial path, and with its path in its step."""
+    rel = Path(path).as_posix()
+    found = WORKSPACE.fullmatch(rel)
+    if found is None:
+        return False
+    return not any(p == k or p.startswith(f"{k.rstrip('/')}/")
+                   for k in keep for p in (rel, found.group(2)))
+
+
 def keep_redacted(src: Path, dest: Path, names: Iterable[str],
-                  secrets: Iterable[str] | list[bytes]) -> None:
+                  secrets: Iterable[str] | list[bytes],
+                  skip: Callable[[Path], bool] | None = None) -> None:
     """keep_results() for files that leave the machine: legion.redact.copy_scrubbed (no links,
-    every file scrubbed, one too large to scrub dropped)."""
-    copy_scrubbed(src, dest, names, secrets)
+    every file scrubbed, one too large to scrub dropped), without the files `skip` names."""
+    copy_scrubbed(src, dest, names, secrets, skip=skip)
 
 
 def redact_env(config: dict) -> dict:

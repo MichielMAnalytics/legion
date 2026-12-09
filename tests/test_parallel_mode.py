@@ -43,8 +43,13 @@ BASE = {'name': 'parallel', 'mode': 'parallel', 'task': TASK, 'model': 'fake-mod
         'agents': {'count': 2}, 'loop': {'prompt': 'Solve', 'while': {'until': '1m'}}}
 
 
-@pytest.mark.parametrize('selector', [None, {'enabled': True}, {'enabled': True, 'artifact': ['/app/answer.txt']}])
-def test_parallel_schema(selector):
+@pytest.mark.parametrize('selector,keep', [
+    (None, []), ({'enabled': True}, []), ({'enabled': True, 'artifact': ['/app/answer.txt']}, []),
+    ({'enabled': True, 'artifact': ['/workspace/answer.txt', 'workspace/out.md',
+                                    'steps/check/artifacts/workspace/proof.md', '/app/workspace/x']},
+     ['artifacts/workspace/answer.txt', 'artifacts/workspace/out.md',
+      'steps/check/artifacts/workspace/proof.md'])])
+def test_parallel_schema(selector, keep):
     spec = Spec.model_validate({**BASE, 'selector': selector})
     compiled = compile_spec(spec, TASK)
     assert compiled.mode == 'parallel'
@@ -52,6 +57,8 @@ def test_parallel_schema(selector):
     assert not compiled.types['agent'].harbor.resources
     assert not compiled.types['agent'].harbor.roster
     assert compiled.selector == spec.selector
+    # the selector's files in Harbor's /workspace copy, which workers otherwise leave out
+    assert compiled.types['agent'].harbor.keep_artifacts == keep
 
 
 @pytest.mark.parametrize('fields,error', [

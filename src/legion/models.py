@@ -1066,6 +1066,9 @@ class HarborSpec(BaseModel):
     # uploaded as the swarm's tools bundle of that version: a worker fetches and unpacks it in
     # its own run dir (None: config's tools_dir and resources_dir, read where they are)
     folders: str | None = None
+    # Trial paths under artifacts/workspace/ the worker keeps although it leaves out the rest of
+    # that folder (legion.worker.harbor.workspace_dump): the selector's `artifact` files there
+    keep_artifacts: list[str] = Field(default_factory=list)
 
     def names(self) -> list[str]:
         """This type's replica names by slot, with `naming: consecutive-id` (its roster's)."""

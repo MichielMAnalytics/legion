@@ -176,6 +176,123 @@ def test_a_runs_bucket_folder_exports_as_a_harbor_job_without_secrets(run, tmp_p
     scan(out)
 
 
+def test_export_leaves_out_trial_workspace_copies(run, tmp_path):
+    """Harbor's copy of a task's /workspace in a Trial (artifacts/workspace/: a coding task's
+    build trees) is not exported from a local bucket folder or run dir; the rest of the Trial is."""
+    trial = run / "agent/agent-002/harness/results" / f"{RUN}-agent-002-t1"
+    for name in ("artifacts/workspace/target/debug/deps/librumdl.rlib",
+                 "artifacts/workspace/node_modules/left-pad/index.js",
+                 "artifacts/workspace/answer.txt"):
+        write(trial / name, "build output")
+    out = tmp_path / "out"
+    res = CliRunner().invoke(cli.app, ["export", str(run), "--output_dir", str(out)])
+    assert res.exit_code == 0, res.output
+    exported = out / RUN / f"{RUN}-agent-002-t1"
+    files = {p.relative_to(exported).as_posix() for p in exported.rglob("*") if p.is_file()}
+    assert not [f for f in files if "workspace" in f]
+    assert {"result.json", "config.json", "agent/trajectory.json", "verifier/grade.json",
+            "artifacts/legion/run.json"} <= files
+
+
+def test_bucket_fetch_skips_trial_workspace_copies_but_the_selectors_files(tmp_path, monkeypatch):
+    """Exporting from a bucket never downloads a Trial's artifacts/workspace/ (a step's too),
+    except the files the run's selector reads there (its compiled spec's `selector.artifact`);
+    agent/, verifier/, artifacts/app/ and artifacts/legion/ come down as before."""
+    import sqlite3
+
+    from tests.worker_fakes import MemoryStore
+
+    store = MemoryStore()
+    monkeypatch.setattr(export, "HubBucketStore", lambda url, token=None: store)
+    db = tmp_path / "state.db"
+    with sqlite3.connect(db) as connection:
+        connection.execute("CREATE TABLE swarms (name TEXT, spec TEXT)")
+        connection.execute("INSERT INTO swarms VALUES (?, ?)", (RUN, json.dumps(
+            {"selector": {"enabled": True, "artifact": ["/workspace/answer.txt"]}})))
+    connection.close()
+    store.files[f"controller/{RUN}/state.db"] = db.read_bytes()
+    trial = f"{RUN}/agent/agent-002/harness/results/{RUN}-agent-002-t1"
+    kept = ["result.json", "config.json", "agent/trajectory.json", "verifier/grade.json",
+            "artifacts/app/answer.txt", "artifacts/legion/run.json",
+            "artifacts/workspace/answer.txt", "steps/check/artifacts/workspace/answer.txt",
+            "verifier/artifacts/workspace/grade.json", "artifacts/app/artifacts/workspace/a.txt"]
+    skipped = ["artifacts/workspace/target/debug/deps/librumdl.rlib",
+               "artifacts/workspace/node_modules/left-pad/index.js",
+               "steps/check/artifacts/workspace/target/debug/build.log"]
+    for name in kept + skipped:
+        store.files[f"{trial}/{name}"] = b"{}"
+    (source,) = export.fetch(f"hf://buckets/ns/runs/{RUN}", tmp_path / "cache")
+    assert source.spec["selector"]["artifact"] == ["/workspace/answer.txt"]
+    local = source.bucket / f"agent/agent-002/harness/results/{RUN}-agent-002-t1"
+    assert {p.relative_to(local).as_posix() for p in local.rglob("*") if p.is_file()} == set(kept)
+
+
+STAGED_SELECTOR = ("bucket_id: ns/runs\nselector:\n  enabled: {enabled}\n  artifact:\n"
+                   "    - /workspace/${{ANSWER_FILE}}\n"
+                   "    - steps/check/artifacts/workspace/${{PROOF:-proof.md}}\n    - {extra}\n")
+WORKSPACE_FILES = ["artifacts/workspace/answer.txt", "steps/check/artifacts/workspace/proof.md",
+                   "artifacts/workspace/target/debug/deps/librumdl.rlib",
+                   "steps/check/artifacts/workspace/target/build.log"]
+
+
+@pytest.mark.parametrize(("enabled", "checkpoint", "kept"), [
+    ("true", None, WORKSPACE_FILES[:2]),  # the staged spec's, its variables filled
+    ("false", None, []),  # a disabled selector keeps nothing, not its whole /workspace
+    ("${SELECT:-false}", None, []),  # disabled once filled
+    ("true", {"selector": None}, []),  # a checkpoint decides, even without a selector
+])
+def test_a_slurm_run_keeps_the_workspace_files_its_selector_reads(sweep, tmp_path, monkeypatch,
+                                                                  enabled, checkpoint, kept):
+    """A Slurm run's workspace files that its selector reads are kept, both in the bucket
+    download (agent-002's Trial) and in the run dir's files (agent-001's): its controller's
+    checkpoint spec says which when there is one; else its staged experiment/spec.yaml, with
+    `${VAR}`s filled from its run.env (or their defaults) and only while the selector is enabled.
+    The rest of the workspace copies go; a verifier folder named artifacts/workspace stays."""
+    import sqlite3
+
+    from tests.worker_fakes import MemoryStore
+
+    class Store(MemoryStore):
+        def download(self, files):
+            requested.extend(r for r, _ in files)
+            super().download(files)
+
+    requested: list[str] = []
+    store = Store()
+    monkeypatch.setattr(export, "HubBucketStore", lambda url, token=None: store)
+    if checkpoint is not None:
+        db = tmp_path / "state.db"
+        with sqlite3.connect(db) as connection:
+            connection.execute("CREATE TABLE swarms (name TEXT, spec TEXT)")
+            connection.execute("INSERT INTO swarms VALUES (?, ?)", ("r", json.dumps(checkpoint)))
+        connection.close()
+        store.files["controller/r/state.db"] = db.read_bytes()
+    done = sweep / "c1/sweep-abc-c1-r0"
+    spec = done / "experiment/spec.yaml"
+    spec.write_text(spec.read_text() + STAGED_SELECTOR.format(enabled=enabled, extra="/workspace"
+                                                               if enabled != "true" else "/app/a"))
+    with (done / "run.env").open("a") as f:
+        f.write("ANSWER_FILE=answer.txt\n")
+    always = ["verifier/artifacts/workspace/grade.json"]
+    local = done / "results/r/agent-001/trials/r-agent-001-t1"
+    remote = "r/agent/agent-002/harness/results/r-agent-002-t1"  # the swarm's folder
+    trial_result(tmp_path / "bucket-trial", "r-agent-002-t1")
+    store.files[f"{remote}/result.json"] = (tmp_path / "bucket-trial/result.json").read_bytes()
+    for name in WORKSPACE_FILES + always:
+        write(local / name, "in the run dir")
+        store.files[f"{remote}/{name}"] = b"in the bucket"
+    out = tmp_path / "out"
+    res = CliRunner().invoke(cli.app, ["export", str(done), "--output_dir", str(out)])
+    assert res.exit_code == 0, res.output
+    want = {"result.json", *kept, *always}
+    assert sorted(r for r in requested if r.startswith(remote)) == sorted(
+        f"{remote}/{n}" for n in want)
+    for trial in ("r-agent-001-t1", "r-agent-002-t1"):
+        (folder,) = out.glob(f"*/{trial}")
+        files = {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()}
+        assert files & set(WORKSPACE_FILES + always) == set(kept + always), trial
+
+
 def test_secrets_must_exist(run, tmp_path):
     """A --secrets file that is not there stops the export: nothing is written unredacted."""
     res = CliRunner().invoke(cli.app, ["export", str(run), "--output_dir", str(tmp_path / "out"),
@@ -1188,7 +1305,7 @@ agents:
         prefix = ''
         def __init__(self, url, token=None):
             assert url == 'hf://buckets/ns/test'
-        def fetch(self, name, cache, *, threads=None):
+        def fetch(self, name, cache, *, threads=None, keep=()):
             return export.Source(name, bucket=bucket)
     monkeypatch.setattr(export, 'Bucket', Bucket)
     out = tmp_path / 'exported'
@@ -1235,7 +1352,7 @@ def fake_hub(monkeypatch) -> tuple[dict, list, list]:
             self.url = url
             clients.append(url)
 
-        def fetch(self, name, cache, *, threads=None):
+        def fetch(self, name, cache, *, threads=None, keep=()):
             fetched[name] = self.url
             return export.Source(name)
 
@@ -1303,7 +1420,7 @@ def test_a_slurm_run_with_a_bucket_is_described_by_its_controllers_checkpoint(sw
     checkpoint = json.loads(json.dumps(offline))
     checkpoint["types"]["agent"]["resolved_model"]["temperature"] = 0.6  # as the apply pinned it
     fake_hub(monkeypatch)
-    monkeypatch.setattr(export.Bucket, "fetch", lambda self, name, cache, *, threads=None:
+    monkeypatch.setattr(export.Bucket, "fetch", lambda self, name, cache, *, threads=None, keep=():
                         export.Source(name, spec=checkpoint))
     export.fetch_bucket_sides([source], tmp_path / "cache")
     spec, origin = tracker.compiled(source)

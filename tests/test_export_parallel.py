@@ -25,7 +25,7 @@ def test_fetch_overlaps_and_preserves_order(tmp_path, monkeypatch):
         def runs(self, pattern):
             return ['first', 'second']
 
-        def fetch(self, name, cache, *, threads=None):
+        def fetch(self, name, cache, *, threads=None, keep=()):
             assert threads == 1
             barrier.wait()
             if name == 'first':
@@ -151,7 +151,7 @@ def test_cli_scrubs_before_truncation_on_parallel_fetch_failure(tmp_path, monkey
         def __init__(self, url, token=None):
             pass
 
-        def fetch(self, name, cache, *, threads=None):
+        def fetch(self, name, cache, *, threads=None, keep=()):
             barrier.wait()
             if name == 'second':
                 raise ValueError('x' * 1975 + ' ' + token)
@@ -227,7 +227,7 @@ def test_cli_fetches_multiple_local_runs_concurrently(tmp_path, monkeypatch):
         def __init__(self, url, token=None):
             clients.append(url)
 
-        def fetch(self, name, cache, *, threads=None):
+        def fetch(self, name, cache, *, threads=None, keep=()):
             assert threads == 1
             barrier.wait()
             if name == 'first':

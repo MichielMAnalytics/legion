@@ -24,7 +24,7 @@ from huggingface_hub import get_token
 from legion import export, latency, stats
 from legion.harbor.results import safe_error
 from legion.models import DEFAULT_PI_MAX_TOKENS, Inference
-from legion.selector_config import DEFAULT_SELECTOR_TIMEOUT
+from legion.selector_config import DEFAULT_SELECTOR_TIMEOUT, artifact_paths
 
 MAX_TEXT = 64000
 MAX_OBSERVATION = 4000
@@ -64,18 +64,6 @@ def _cap(text: str, limit: int) -> str:
     remaining = limit - len(marker)
     head = remaining * 2 // 3
     return text[:head] + marker + text[-(remaining - head):]
-
-def artifact_paths(artifacts: list[str]) -> tuple[Path, ...]:
-    """Paths relative to a Trial or one of its steps, in candidate preference order."""
-    paths = []
-    for name in artifacts:
-        rel = name.lstrip('/')
-        if name.startswith('/') or rel.startswith('artifacts/'):
-            paths.append(Path(f'artifacts/{rel}' if name.startswith('/') else rel))
-        else:
-            paths.extend((Path(rel), Path(f'artifacts/{rel}')))
-    return tuple(paths)
-
 
 def _tool_call(name: str, arguments) -> str:
     arguments = json.dumps(arguments, ensure_ascii=False, sort_keys=True)

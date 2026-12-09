@@ -30,7 +30,7 @@ import os
 import re
 import stat
 import urllib.parse
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -278,11 +278,15 @@ def safe_files(src: Path, names: Iterable[str]) -> list[Path]:
 
 
 def copy_scrubbed(src: Path, dest: Path, names: Iterable[str],
-                  secrets: Scrubber | Iterable[str] | Iterable[bytes]) -> list[Path]:
-    """safe_files(src, names) written scrubbed to the same places under `dest`. A file over
-    max_bytes() is dropped (logged); returns the dropped ones."""
+                  secrets: Scrubber | Iterable[str] | Iterable[bytes],
+                  skip: Callable[[Path], bool] | None = None) -> list[Path]:
+    """safe_files(src, names) written scrubbed to the same places under `dest`, except those
+    whose path relative to `src` `skip` names. A file over max_bytes() is dropped (logged);
+    returns the dropped ones."""
     scrubber, dropped, root = Scrubber.of(secrets), [], dest.resolve()
     for file in safe_files(src, names):
+        if skip is not None and skip(file.relative_to(src)):
+            continue
         target = dest / file.relative_to(src)
         if not target.resolve().is_relative_to(root):  # a link already in `dest`
             log.warning("not kept: %s leads out of %s", target, dest)

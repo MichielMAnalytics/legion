@@ -50,6 +50,7 @@ from legion.models import (
     selector_off,
     selector_switch,
 )
+from legion.selector_config import workspace_artifacts
 from legion.world.protocol import ADMIN_TOKEN_ENV
 
 from .config import (
@@ -636,6 +637,7 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
                 # consecutive names and roles; words: none here, each assign carries the run's
                 "roster": spec.agents.roster() if spec.naming == "consecutive-id" and spec.mode != "parallel" else {},
                 "folders": folders,
+                "keep_artifacts": workspace_artifacts(spec.selector.artifact if spec.selector else []),
             },
         }
     swarm = SwarmSpec.model_validate({
