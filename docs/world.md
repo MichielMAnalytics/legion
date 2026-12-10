@@ -376,6 +376,10 @@ resources:
   subnets, `172.16.0.0/12`) and rootless docker, where `host-gateway` is inside RootlessKit's
   namespace, not the worker's machine.
 - `transport: gateway` (world, board) needs a gateway.
+- `agent_header: true` adds `X-Legion-Agent` to every inference call the gateway makes, set to the
+  agent its token names (an agent's own header never passes). An upstream that records each agent
+  apart, such as a capture proxy collecting every agent's tokens for training, keys on it. It is
+  off by default, so a model provider learns no agent names.
 - Each Trial gets a new token when it starts; its end, the next Trial's token and the agent
   leaving the worker revoke it. The gateway names the agent from the token, never from its headers. Agents
   send it as `X-World-Token` (Pi through its models.json headers, Codex through its provider's

@@ -532,6 +532,30 @@ async def test_inference_streams_through_with_the_key_and_counts_each_call_once(
         await gw.stop()
 
 
+async def test_agent_header_names_the_tokens_agent_to_the_upstream(model, tmp_path):
+    """With `agent_header`, every inference call carries X-Legion-Agent set to the token's agent, so
+    an upstream (a capture proxy) can keep each agent's calls apart; an agent's own header is
+    replaced, never passed. Off (the default), the upstream sees no agent name (the test above)."""
+    gw = Gateway({"port": 0, "agent_header": True}, state_dir=tmp_path, agents=[], secrets=[])
+    await gw.start()
+    agent = AgentConfig(name="pi", model_name=MODEL, base_url=f"{model}/v1",
+                        model_api_key_name="HF_INFERENCE_TOKEN", env={"HF_INFERENCE_TOKEN": KEY})
+    try:
+        gw.bind("agent-001")
+        gw.route("agent-001", agent, KEY, {})
+        headers = {"Authorization": f"Bearer {agent.env['HF_INFERENCE_TOKEN']}",
+                   "X-Legion-Agent": "agent-002"}  # what the agent claims
+        ask = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}
+        async with httpx.AsyncClient(base_url=agent.base_url, headers=headers) as client:
+            r = await client.post("/chat/completions", json=ask)
+        assert r.status_code == 200
+        (seen,) = Model.seen
+        assert seen["headers"]["X-Legion-Agent"] == "agent-001"
+        assert seen["headers"]["Authorization"] == f"Bearer {KEY}"
+    finally:
+        await gw.stop()
+
+
 @pytest.mark.parametrize("harness, api, key_env, upstream, path", [
     ("codex", "openai_responses", "OPENAI_API_KEY", "/v1", "/responses?stray=1"),
     ("claude-code", "anthropic_messages", "ANTHROPIC_API_KEY", "", "/v1/messages?beta=true"),

@@ -12,7 +12,8 @@ by legion.harbor.resources.for_backend).
   (Claude Code), `/inference/v1beta/models/<model>:generateContent` or `:streamGenerateContent`
   (Antigravity): the one of the agent's API (its `inference.api_format`), to the agent's own
   upstream (`route`: what the Trial would have called) with the real key added as that API takes
-  it, only for the agent's model. The answer streams through as it arrives; each call's usage
+  it, only for the agent's model; with `agent_header`, also `X-Legion-Agent`, the token's agent.
+  The answer streams through as it arrives; each call's usage
   (Chat Completions: forced on with `stream_options.include_usage`; Responses: its
   `response.completed`; Messages: `message_start` and `message_delta`; Gemini: its last
   `usageMetadata`, streamed as SSE, forced with `alt=sse`) is emitted as a `usage`
@@ -59,7 +60,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from legion.harbor.results import write_json
 from legion.models import TokenUsage
-from legion.world.protocol import TOKEN_HEADER
+from legion.world.protocol import AGENT_HEADER, TOKEN_HEADER
 
 PORT = 8790
 CALLS_MAX = 8  # inference calls, and world, board and git calls, one agent has in flight; more: 429
@@ -83,6 +84,10 @@ class Options(BaseModel):
     # None: PORT on an HF Job (the port the controller exposes), any free port elsewhere
     port: int | None = Field(default=None, ge=0, le=65535)
     host: str | None = None  # the name containers reach this machine by (resources.for_backend)
+    # Name the caller to its model upstream: `X-Legion-Agent` on every inference call, set from the
+    # token (never the agent's own header), so an upstream can key sessions per agent (a capture
+    # proxy recording each agent's tokens for training). Off: upstreams learn no agent names.
+    agent_header: bool = False
 
 
 @dataclass
@@ -446,6 +451,8 @@ class Resource:
             payload["stream_options"] = {**(payload.get("stream_options") or {}),  # unasked
                                          "include_usage": True}
         headers = {k: v for k, v in request.headers.items() if k in FORWARD_IN} | up.headers
+        if self.options.agent_header:  # the token's agent: an agent's own header never passes
+            headers[AGENT_HEADER] = name
         if up.api == "anthropic_messages":  # Anthropic's own key header
             headers |= {"x-api-key": up.key,
                         "anthropic-version": headers.get("anthropic-version", ANTHROPIC_VERSION)}
