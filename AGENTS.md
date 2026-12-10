@@ -19,7 +19,7 @@ casually: controller, worker and CLI all import it.
 - Keep imports at module scope by default. Use function-local imports only for a concrete reason,
   such as avoiding a circular dependency, keeping optional dependencies optional, or deferring
   expensive initialization. Add a short comment explaining the reason.
-- Install with `uv sync --all-extras` (Harbor and controller dependencies are included by default; the dev extra adds tests and linting).
+- Install with `uv sync --all-extras` (Harbor and controller dependencies are included by default; `dev` adds tests and linting, and `openenv` adds OpenEnv for publishing prebuilt task images).
 - `ruff check` and `pytest` must pass before pushing.
 - Always pass `namespace=` to every `huggingface_hub` jobs call (saves a `whoami` per call).
 - Never launch an HF Job from tests. Experiments launch jobs only on `cpu-basic` unless the operator approved otherwise.
@@ -44,6 +44,13 @@ casually: controller, worker and CLI all import it.
   `.legion/` readers. It must run and grade with plain `harbor run`, no legion installed.
 - Grading, LLM judges included, lives in the task's Harbor verifier (`tests/`), not in post-hoc
   scripts. See docs/tasks.md ("Grade in the verifier", "Check it runs without Legion").
+- For single-container Harbor tasks, publish and digest-pin a prebuilt public image (required
+  for `hf-sandbox` and used directly by Podman/Docker without rebuilding at Trial time; any
+  public OCI registry works, or publish to `cr.hf.co` with `--public`) using
+  `openenv harbor build-images` via the `openenv` extra (`uv sync --extra openenv`). Keep
+  `environment/Dockerfile` self-contained (no Compose stack, local mounts, or verifier secrets),
+  verify with `harbor run` (`oracle` and `nop`), and pin the resulting dataset commit in
+  `task.revision`. See `docs/tasks.md` ("Publish prebuilt task images", "Common pitfalls").
 - Everything legion-specific for an env lives in `experiments/<exp>/`: specs (`team.yaml` / `solo.yaml`,
   variants, `sweep.yaml`), `team.md` or prompts, and a README. No `score.py`, `metrics.py` or
   `tools/`: stats across runs come from Harbor's job metrics and `legion.results`, and agent

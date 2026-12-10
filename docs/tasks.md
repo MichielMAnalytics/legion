@@ -62,18 +62,20 @@ Commit the task to the dataset and record the full commit SHA.
 
 ## Publish prebuilt task images
 
-[OpenEnv's `harbor build-images`](https://github.com/openenv/OpenEnv/pull/1805) can
-publish task environments to the [Hub container registry](https://huggingface.co/docs/hub/containers).
-Use an OpenEnv checkout containing that change, a Hub token with write access to the
-container repository and dataset, and a local checkout of the Harbor dataset. For example:
+[OpenEnv](https://pypi.org/project/openenv/)'s `openenv harbor build-images` (`openenv>=1.0.0,<2`)
+publishes task environments to the [Hub container registry](https://huggingface.co/docs/hub/containers).
+Install Legion's optional `openenv` extra (`uv sync --extra openenv`, or `pip install -e '.[openenv]'`
+in a Legion checkout; `uv tool install 'openenv>=1.0.0,<2'` outside one), and use a Hub token with
+write access to the container repository and dataset alongside a local checkout of the Harbor dataset.
+For example:
 
 ```sh
-uv tool install 'git+https://github.com/openenv/OpenEnv.git@1d2d4552'
+uv sync --extra openenv
 hf auth login --add-to-git-credential
+uv run openenv harbor build-images /path/to/dataset-checkout --registry cr.hf.co/your-org/your-images --task my-task --plan
+uv run openenv harbor build-images /path/to/dataset-checkout --registry cr.hf.co/your-org/your-images --task my-task --public --builder docker --in-place
+uv run openenv harbor build-images /path/to/dataset-checkout --task my-task --verify-only --require-digest-pin
 cd /path/to/dataset-checkout
-openenv harbor build-images . --registry cr.hf.co/your-org/your-images --task my-task --plan
-openenv harbor build-images . --registry cr.hf.co/your-org/your-images --task my-task --public --builder docker --in-place
-openenv harbor build-images . --task my-task --verify-only --require-digest-pin
 git diff -- tasks/my-task/task.toml
 git add tasks/my-task/task.toml
 git commit -m 'Pin prebuilt task image'
@@ -85,11 +87,13 @@ Replace the paths, task and lowercase registry namespace and repository with you
 `hf auth login` saves a token; `HF_TOKEN` can supply it instead. OpenEnv uses that token
 for `cr.hf.co` authentication and can create the container repository. `--public` applies
 when creating a repository; check the visibility of an existing one. Container publishing
-must be enabled for the namespace. OpenEnv requires a lowercase `--registry` reference.
-If auto-creation returns HTTP 403 for a mixed-case organization, pre-create the container
-repository using its canonical organization casing with
-`POST https://huggingface.co/api/containers/<Org>/<repo>`, then use the lowercase registry
-reference with OpenEnv. For a Docker Buildx
+must be enabled for the namespace. `--registry` must be a lowercase OCI reference
+(`cr.hf.co/<namespace>/<name>`). If container-repository creation returns HTTP 403 for a
+non-existent repo under a mixed-case namespace, OpenEnv looks up the token's user and
+organizations via `/api/whoami-v2` and retries once with the matching canonical casing; if
+auto-creation still fails, pre-create the repository with
+`POST https://huggingface.co/api/containers/<Org>/<repo>` and then pass the lowercase
+`--registry` reference to OpenEnv. For a Docker Buildx
 build, install Docker with a running daemon and Buildx. Alternatively, `--builder kaniko
 --namespace your-org` runs builds that need `RUN` on HF Jobs and incurs job costs. It
 uses a private Hub bucket (`your-org/openenv-kaniko-builds` by default) for temporary

@@ -24,6 +24,7 @@ dependencies = [
 [project.optional-dependencies]
 controller = []  # compatibility: existing deployments install `[controller]`
 worker = []  # kept: Dockerfile.worker installs `[worker]`
+openenv = ["openenv>=1.0.0,<2"]  # build and publish prebuilt Harbor task images (`openenv harbor build-images`)
 dev = ["pytest>=8", "pytest-asyncio>=0.23", "pytest-xdist>=3", "ruff>=0.6", "respx>=0.21"]
 
 [project.scripts]

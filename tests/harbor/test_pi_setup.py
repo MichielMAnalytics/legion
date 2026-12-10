@@ -369,7 +369,7 @@ def test_output_budget_extension_caps_auto_compaction_against_pi_sdk(tmp_path):
             proc = subprocess.run(
                 ["pi", "--print", "--mode", "json", "--provider", "custom", "--model", "test-model",
                  "--session-dir", str(d / "sessions"), "solve " + ("x " * 200)],
-                env=env, capture_output=True, text=True, timeout=30, check=False,
+                cwd=d, env=env, capture_output=True, text=True, timeout=30, check=False,
             )
             assert proc.returncode == 0, proc.stderr
             # Mirror Harbor's `> /logs/agent/pi.txt 2>&1` (stdout + stderr).
