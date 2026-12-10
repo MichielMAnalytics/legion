@@ -92,8 +92,9 @@ agent instead of blocking. Timeouts and other errors are not retried automatical
 
 ## ProgramBench
 
-See [the collaboration example](../experiments/programbench/README.md).
-Agents publish only original source, their own tests and build scripts. Never share
+The [ProgramBench experiment](../experiments/programbench/README.md) shares its team's
+program through a [worker-local repository](local-repo.md). When a ProgramBench team shares
+code through `hf_repo` instead, agents publish only original source, their own tests and build scripts. Never share
 the provided reference executable, hidden tests, upstream source, credentials or
 large artifacts. Git LFS upload/download is outside this tool's scope.
 

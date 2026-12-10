@@ -1,0 +1,16 @@
+spec: serial.yaml
+max_runs: 8
+max_agents: 32
+infrastructure_retries: 1
+run_timeout: 8h
+overrides:
+  compute:
+    kind: slurm
+    partition: ${SLURM_PARTITION:-}
+    cpus: 8
+    mem: 16G
+  bucket_id: ${BUCKET_ID:-}
+  inference:
+    context_window: 262144
+matrix:
+  program: programbench-tasks.yaml

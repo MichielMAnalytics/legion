@@ -1,0 +1,49 @@
+# One agent on one ProgramBench task. What it needs and how to launch: README.md.
+name: serial
+mode: serial
+model: Qwen/Qwen3.5-9B
+naming: consecutive-id
+inference:
+  api_format: vllm_chat_completions
+  urls: ${SERVER_URL:-http://localhost:8000/v1}
+  api_key_env: ${INFERENCE_API_KEY_ENV:-}
+  reasoning_effort: 'off'
+  # Qwen3.5-9B model card's non-thinking preset for reasoning tasks (the repo has no generation_config.json)
+  temperature: 1.0
+  top_p: 1.0
+  top_k: 40
+task:
+  repo: HuggingFaceSwarms/ProgramBench
+  selector: ${TASK_ID:-rvben--rumdl.2d75c4d}
+  revision: fdf7efadb9f42aeec6459765c1cd3172aef629b8
+agents:
+  count: 1
+environment:
+  backend: podman
+workers:
+  agents_per_worker: 1
+  turn_timeout: 30m
+loop:
+  start_prompt: >-
+    Implement the program described in the task. `./compile.sh` should produce a self-contained
+    `./executable` binary or standalone bundle rather than importing loose source files from
+    `/workspace/<program>/`.
+  prompt: >-
+    Keep improving your implementation: compare it with the reference `./executable` on new
+    inputs, fix the differences, and check that `./compile.sh` still builds. `./compile.sh`
+    should produce a self-contained `./executable` binary or standalone bundle rather than
+    importing loose source files from `/workspace/<program>/`.
+  every: turn_end
+  while:
+    until: 6h
+    until_from: first_turn
+  final:
+    timeout: 20m
+    prompt: >-
+      The run is ending. Stop adding features, make sure `./compile.sh` builds `./executable`
+      cleanly from your source, and commit your changes.
+limits:
+  run_timeout_seconds: 27000
+  agent_max_turns: 1000
+  # Pi stops a bash command after 120 s by default; Rust and C++ `./compile.sh` builds take longer
+  command_timeout_seconds: 600

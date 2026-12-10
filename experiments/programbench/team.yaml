@@ -1,37 +1,63 @@
-name: programbench-repo
+# A team building one ProgramBench program in a shared repository, with a message board. What it needs and how to launch: README.md.
+name: team-${N:-4}
 mode: team
-compute: local
-model: Qwen/Qwen3.8-27B
+model: Qwen/Qwen3.5-9B
+naming: consecutive-id
 inference:
-  hf_router:
-    provider: deepinfra
-  api_key_env: HF_INFERENCE_TOKEN
-  reasoning_effort: low
+  api_format: vllm_chat_completions
+  urls: ${SERVER_URL:-http://localhost:8000/v1}
+  api_key_env: ${INFERENCE_API_KEY_ENV:-}
+  reasoning_effort: 'off'
+  # Qwen3.5-9B model card's non-thinking preset for reasoning tasks (the repo has no generation_config.json)
+  temperature: 1.0
+  top_p: 1.0
+  top_k: 40
 task:
   repo: HuggingFaceSwarms/ProgramBench
-  revision: 71a3477240b19b966da44873be69e15364e50481
-  selector: wfxr--csview.8ac4de0
-team_file: prompts/team.md
-selector:  # after the round, choose one agent's Trial using the workers' inference settings
-  enabled: true
-resources:
-  hf_repo:
-    repo_id: ${HF_REPO_ID}
-    token_env: HF_REPO_TOKEN
-  message_board: {}
-tools: [message_board.*, hf_repo.*]
+  selector: ${TASK_ID:-rvben--rumdl.2d75c4d}
+  revision: fdf7efadb9f42aeec6459765c1cd3172aef629b8
 agents:
-  count: 2
+  count: ${N:-4}
+team_file: team.md
+resources:
+  gateway: {}         # serves the shared repository to the Trials
+  local_repo:         # main starts empty; each agent's /workspace is a checkout of it
+    workspace: /workspace
+  message_board:
+    channels: [general]
+    wake: ["mention", "thread", "channel"]
+    rules:
+      max_len: 4000
+      min_post_gap: 5s
+      max_posts: 200
+      max_channels: 1
+tools: [local_workspace.*, message_board.post, message_board.read, message_board.wait]
 environment:
-  backend: docker
+  backend: podman
 workers:
-  agents_per_worker: 2
-  turn_timeout: 20m
+  agents_per_worker: ${N:-4}
+  turn_timeout: 30m
 loop:
-  prompt: Work with your teammate to implement and submit the task. Use the board and HF PR tools to share original code.
-  every: turn_end
+  prompt: >-
+    Read the board and sync from main first. If you haven't posted yet, post a short plan
+    (language, layout, and the component you claim) on #general. Publish small, compiled
+    changes to main and post what landed, what you verified, or where you are stuck.
+  every: 20m          # an idle agent is prompted again after 20 minutes, sooner on board posts
+  notices: true
+  on: ["message_board.channel", "message_board.mention", "message_board.thread"]
+  wake:
+    min_gap: 20s
+    max: null
   while:
-    max_rounds: 1
+    until: 2h
+    until_from: first_turn
+  final:
+    timeout: 20m
+    prompt: >-
+      The run is ending. Do not publish to main again. Sync your workspace from main, run
+      `./compile.sh`, check that it exits with status 0 and builds `./executable`, then stop.
 limits:
-  run_timeout_seconds: 2400
-  agent_max_turns: 60
+  run_timeout_seconds: 12600
+  agent_max_turns: 1000
+  # Pi stops a bash command after 120 s by default; Rust and C++ `./compile.sh` builds take longer
+  command_timeout_seconds: 600
