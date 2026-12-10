@@ -31,7 +31,7 @@ loop:
   while:
     until: 90m
     until_from: first_turn
-    agent_output_tokens: 137216  # 4 × (32768 + 2048) less the final 2048 below
+    agent_output_tokens: 202752  # 4 x (49152 + 2048) less the final 2048 below
   final:
     agent_output_tokens: 2048
     prompt: Leave just your final answer in /app/answer.txt.

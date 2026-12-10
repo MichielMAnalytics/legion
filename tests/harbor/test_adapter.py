@@ -1475,6 +1475,44 @@ def runtime(tmp_path):
                         adapter=a, outbox=Outbox()), a
 
 
+
+@pytest.mark.parametrize("cap", [2048, None])
+async def test_a_final_prompt_after_the_harness_took_a_spent_wake_gets_its_own_turn(fakes, tmp_path,
+                                                                                    cap):
+    """agent_output_tokens spent, then a wake: the turn server takes it and reads its budget (0)
+    before the worker sees that turn start. A final prompt that comes in between belongs to the
+    next turn, with its own allowance (unset: no clamp) and prompt ID; the empty wake turn is
+    no final round."""
+    from legion.models import LoopFinal, LoopMeta, LoopSpec, LoopWhile
+
+    from ..worker_fakes import until
+
+    rt, a = runtime(tmp_path)
+    rt.spec = rt.spec.model_copy(update={"loop": LoopSpec(
+        prompt="go", while_=LoopWhile(agent_output_tokens=100),
+        final=LoopFinal(prompt="finish", agent_output_tokens=cap))})
+    budgets, read = [], rt.remaining_output_tokens
+    final = LoopMeta(kind="final", type="agent", final_id="r:cap:agent-0000")
+
+    def sampled():
+        budgets.append(read())
+        if len(budgets) == 2:  # the wake's turn is taken: the final prompt comes now
+            asyncio.get_running_loop().create_task(rt.prompt("finish", prompt_id="f", loop=final))
+        return budgets[-1]
+
+    a.set_output_budget(sampled)
+    await rt.setup(restore=False)
+    await rt.prompt("one", prompt_id="p1")
+    await until(lambda: rt.state.turns == 1)
+    await rt.prompt("wake", prompt_id="w", loop=LoopMeta(kind="loop", type="agent", wake=True))
+    await until(lambda: rt.state.turns == 3)
+    ended = [e.data["data"] for e in rt.outbox._q if e.type == "turn_ended"]
+    assert budgets == [100, 0, cap]
+    assert [(e.get("prompt_id"), e.get("final")) for e in ended] == [
+        ("p1", False), ("w", False), ("f", True)]
+    assert len(fakes.pi) == 2 and fakes.prompts[1].endswith("finish")
+    assert rt.state.final_output_tokens == 100
+
 async def test_a_restart_prompt_names_no_worker_path(fakes, tmp_path):
     from ..worker_fakes import event_types, until
 

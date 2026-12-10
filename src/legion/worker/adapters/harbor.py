@@ -117,11 +117,16 @@ class HarborAdapter:
         self._finishing: dict[str, asyncio.Task] = {}
         self._network_id = uuid.uuid4().hex[:8]  # names and labels this adapter's networks
         self._output_budget: Callable[[], int | None] | None = None
+        self._take: Callable[[], None] | None = None
         self._latency: latency.Recorder | None = None  # the sessions' summary, from the 1st Trial
 
     def set_output_budget(self, fn: Callable[[], int | None]) -> None:
         """Per-turn remaining output token callback supplied by AgentRuntime."""
         self._output_budget = fn
+
+    def set_prompt_taker(self, fn: Callable[[], None]) -> None:
+        """Called when the turn server takes the queued prompts for its next turn (Channel.take)."""
+        self._take = fn
 
     def session_files(self, session_id: str | None) -> list[Path]:
         """Every session file of the agent, at its path under the harness's session dir: one
@@ -593,7 +598,7 @@ class HarborAdapter:
                               model=self.spec.harness_model, trial_seconds=trial_seconds,
                               max_turns=config.limits.agent_max_turns, restore=restore,
                               metered=gateway is not None,
-                              remaining_output_tokens=self._output_budget)
+                              remaining_output_tokens=self._output_budget, take=self._take)
             self._endpoint(channel, tc.agent.base_url)
             trial.agent.channel = channel
             self.trial = trial

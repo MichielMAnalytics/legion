@@ -52,7 +52,7 @@ loop:
     agent_output_tokens: 32768   # per agent, reasoning tokens included
   final:
     agent_output_tokens: 2048
-    prompt: "The run is ending. Make sure /app/answer.txt holds just your final answer (the value only), then stop."
+    prompt: "Wrap up now: make sure /app/answer.txt holds just your final answer (the value only), then stop."
 limits:
   run_timeout_seconds: 2400
   agent_max_turns: 60

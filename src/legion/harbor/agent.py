@@ -116,6 +116,10 @@ class Channel:
     # Remaining output budget for the loop or final round; None when its cap is unset.
     # Evaluated right before each turn starts.
     remaining_output_tokens: Callable[[], int | None] | None = None
+    # Called when the turn server has taken every queued prompt for its next turn, right
+    # before that turn's budget is read: the prompts sent so far are that turn's, later ones
+    # the next turn's (the worker binds their prompt IDs and loop kind here).
+    take: Callable[[], None] | None = None
 
 
 def _events(path):
@@ -460,6 +464,8 @@ class TurnServer:
         ch = self.channel
         self.busy, self._killed = True, False
         self.idle.clear()
+        if ch.take is not None:  # no await since the queue was drained: these are its prompts
+            ch.take()
         self._turn_output_budget = (
             ch.remaining_output_tokens() if ch.remaining_output_tokens is not None else None
         )

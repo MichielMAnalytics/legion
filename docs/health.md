@@ -192,7 +192,7 @@ are never rewritten (resume reads them); `legion.status.normalise` maps each to 
 | `worker.rotated`, `worker.sync_failed` | `memory_rotation`, `sync_failed` | swarm | memory rotation; a final sync failed |
 | `type.launch_refused` | `launch_refused` | swarm | a type's launches stop until the next apply |
 | `loop.started`, `loop.updated`, `loop.tick`, `loop.wake`, `loop.stopped`, `loop.max_turns`, `loop.prompt` | `loop_*` | swarm, agent | the loop engine (docs/loop.md) |
-| `loop.final_round`, `loop.final_done` | `final_round`, `final_done` | swarm, agent | the final round |
+| `loop.final_round`, `loop.final_done`, `loop.final_timeout` | `final_round`, `final_done`, `final_timeout` | swarm, agent | the final round; `final_timeout`: an early final round cut at `final.timeout` |
 | `ramp.step`, `ramp.held` | `ramp_step`, `ramp_held` | swarm | a ramp step, a capacity hold |
 | `world.down`, `world.up`, `world.knob` | `world_down`, `world_up`, `world_knob` | swarm | the world probe; a knob changed |
 | `budget.stop`, `budget.cleared` | `budget_stop`, `budget_cleared` | swarm | `limits.budget_usd` |

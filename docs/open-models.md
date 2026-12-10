@@ -551,7 +551,8 @@ larger value.
 
 `max_tokens` caps each request; `loop.while.agent_output_tokens` is a different limit, an
 agent's output budget across loop turns. `loop.final.agent_output_tokens` optionally sets a
-separate fresh budget for each agent's final round. Pi clamps calls to the remaining budget;
+separate fresh budget for each agent's final round, which an agent at
+its `agent_output_tokens` cap gets at once (docs/loop.md). Pi clamps calls to the remaining budget;
 the gateway refuses further calls after the cap is reached. Both depend on reported usage.
 
 ## Cost

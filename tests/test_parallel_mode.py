@@ -455,7 +455,8 @@ def test_single_mode_experiment_specs(experiment, filenames):
         assert swarm.mode == spec.mode
         if spec.mode == 'parallel':
             _, inference, timeout = selector_config.for_run(swarm)
-            assert inference.max_tokens == 32768
+            # the workers' per-agent loop budget
+            assert inference.max_tokens == (49152 if experiment == 'aops-math' else 32768)
             assert timeout == (360 if experiment == 'aops-math' else 1200)
     assert not specs[0].resources and specs[2].resources['message_board']
     assert specs[1].agents.count == 1

@@ -20,7 +20,8 @@ FAILING = ("world_down", "provider_down")  # world_pending (Slurm PENDING) is de
 RENAMED = {
     "stuck": "agent.stuck", "nudge": "agent.nudged", "spawned": "agent.spawned",
     "child_removed": "agent.child_removed", "final_round": "loop.final_round",
-    "final_done": "loop.final_done", "paused": "swarm.stopped", "remove_swarm": "swarm.removed",
+    "final_done": "loop.final_done", "final_timeout": "loop.final_timeout",
+    "paused": "swarm.stopped", "remove_swarm": "swarm.removed",
     "launch": "worker.launched", "launch_failed": "worker.launch_failed",
     "launch_refused": "type.launch_refused", "crash": "worker.crashed",
     "crashloop": "worker.crashloop", "planned_restart": "worker.restarted", "end": "worker.ended",

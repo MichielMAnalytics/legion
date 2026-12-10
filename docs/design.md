@@ -331,4 +331,4 @@ so heartbeats carry a running turn's tokens and `budget_usd` stops a run at most
 | Controller restarts | restore its state (Checkpoint and resume), check workers against the backend's jobs, reattach to `hf_jobs` servers by label, wait for heartbeats |
 | An `hf_jobs` server fails to start | the launch stops with the reason and the job's last log lines; its jobs are cancelled |
 | Rate limits (429) | back off, honour `Retry-After`, keep launch spacing |
-| An agent behind a gateway reaches its per-agent cap | further inference calls get 402; `loop.while` caps stop loop work, and `loop.final.agent_output_tokens` separately caps the final round |
+| An agent behind a gateway reaches its per-agent cap | further inference calls get 402; `loop.while` caps stop loop work; with `loop.final`, an agent at `agent_output_tokens` gets its final round at once, capped separately by `loop.final.agent_output_tokens` |

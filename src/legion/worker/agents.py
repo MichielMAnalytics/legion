@@ -172,8 +172,15 @@ class AgentRuntime:
         self._loop_inflight: LoopMeta | None = None  # a loop prompt taken, its turn not started
         self._turn_final = False  # the running turn is a final-round prompt's
         self._interrupted_final = False  # retain attribution until the stopped adapter drains
+        # (prompt ids, loop meta) the harness took for the turn it is starting, until the worker
+        # sees that turn start: a prompt that comes in between is the next turn's (`_take`)
+        self._taken: tuple[list[str], LoopMeta | None] | None = None
+        self._takes = False  # the adapter reports each turn's take
         if set_budget := getattr(adapter, "set_output_budget", None):
             set_budget(self.remaining_output_tokens)
+        if set_taker := getattr(adapter, "set_prompt_taker", None):
+            set_taker(self._take)
+            self._takes = True
 
     # ------------------------------------------------------------------ paths and state
     def purge(self) -> None:
@@ -274,8 +281,10 @@ class AgentRuntime:
             text = self._loop_prompt(text, loop, prompt_id)
         if timeout:
             self._next_timeout = parse_duration(timeout).total_seconds()
-        if prompt_id:  # joins the turn in flight, or starts the next one
-            (self._turn_pids if self.turn_id is not None else self._pids).append(prompt_id)
+        if prompt_id:  # joins the turn in flight, or starts the next one (with `_take`: the
+            # next turn the harness takes, as a prompt sent during a turn joins the next one)
+            (self._turn_pids if self.turn_id is not None and not self._takes
+             else self._pids).append(prompt_id)
         if self.phase == "running" and not self._stop_req:
             await self._forward(text)
             return
@@ -399,6 +408,10 @@ class AgentRuntime:
             if self.turn_id is not None:  # SIGKILLed: the OOM killer (or the memory watchdog)
                 self._interrupt("oom_killed" if self._exit_code in (-9, 137) else "process exited")
             self._interrupted_final = False
+            if self._taken is not None:  # taken, but no turn seen: the prompts' again
+                (pids, meta), self._taken = self._taken, None
+                self._pids = pids + self._pids
+                self._loop_inflight = self._loop_inflight or meta
             if not self.buffer and self._loop_inflight is not None:
                 self._loop_untaken()
             self.awaiting = False
@@ -458,7 +471,7 @@ class AgentRuntime:
                 extra = {}
                 if self._usage_missing(ev.status):
                     extra["usage_missing"] = True
-                extra.update(self._pid_fields())
+                extra.update(self._pid_fields(), final=self._turn_final)
                 self.emit("turn_ended", {"status": ev.status, "error": ev.error, "tokens": tokens,
                                          "total_tokens": total_tokens,
                                          "tool_calls": self._turn_tool_calls,
@@ -536,10 +549,19 @@ class AgentRuntime:
         self._turn_call_names = []
         self._sync_final_budget()
         self._interrupted_final = False
-        self._turn_final = getattr(self._loop_inflight, "kind", None) == "final"
-        self._loop_inflight = None
-        self._turn_pids, self._pids = self._pids, []
+        if self._taken is not None:  # what the harness took; later prompts stay for the next turn
+            (self._turn_pids, meta), self._taken = self._taken, None
+        else:
+            meta, self._loop_inflight = self._loop_inflight, None
+            self._turn_pids, self._pids = self._pids, []
+        self._turn_final = getattr(meta, "kind", None) == "final"
         self.emit("turn_started", {**data, **self._pid_fields()})
+
+    def _take(self) -> None:
+        """The harness took every prompt forwarded so far for its next turn, before reading
+        its budget (Channel.take): their prompt IDs and loop meta are that turn's."""
+        self._taken = (self._pids, self._loop_inflight)
+        self._pids, self._loop_inflight = [], None
 
     def _pid_fields(self) -> dict[str, Any]:
         """`prompt_id` (the last prompt of the turn), and `prompt_ids` when it took several."""
@@ -561,7 +583,8 @@ class AgentRuntime:
             tokens = {m: u.model_dump() for m, u in self._turn_tokens.items()}  # as turn_ended
             total_tokens = {m: u.model_dump() for m, u in self.state.tokens.items()}
             self.emit("turn_interrupted", {"reason": reason, "tokens": tokens,
-                                           "total_tokens": total_tokens, **self._pid_fields()})
+                                           "total_tokens": total_tokens, **self._pid_fields(),
+                                           "final": self._turn_final})
             self._interrupted_final = self._turn_final
             self._end_turn()
             self._after_turn("interrupted", reason)
@@ -598,11 +621,15 @@ class AgentRuntime:
         elif text:
             self._turn_text = text
 
+    def _pending_meta(self) -> LoopMeta | None:
+        """The loop meta of the next turn: the one the harness took, else the worker's."""
+        return self._taken[1] if self._taken is not None else self._loop_inflight
+
     def in_final(self) -> bool:
         """A final-round prompt is taken or its turn runs: exempt from `agent_usd` (docs/loop.md)."""
         if self.turn_id is not None:
             return self._turn_final
-        return getattr(self._loop_inflight, "kind", None) == "final"
+        return getattr(self._pending_meta(), "kind", None) == "final"
 
     def spend_usd(self) -> float:
         from legion.controller.prices import cost_usd, type_price_table
@@ -616,8 +643,10 @@ class AgentRuntime:
     def remaining_output_tokens(self) -> int | None:
         """Remaining output tokens in the current phase, or None when its cap is unset."""
         lp = self.spec.loop
-        pending = self._loop_inflight
-        if getattr(pending, "kind", None) == "final" or self.in_final():
+        pending = self._pending_meta()
+        final = getattr(pending, "kind", None) == "final"
+        # taken for a turn the worker has not seen start: that turn's own prompts decide
+        if final or (self._taken is None and self.in_final()):
             cap = lp.final.agent_output_tokens if lp is not None and lp.final is not None else None
             spent = (0 if pending is not None and pending.final_id is not None
                      and pending.final_id != self.state.final_id else self.state.final_output_tokens)
@@ -627,7 +656,7 @@ class AgentRuntime:
 
     def _sync_final_budget(self) -> None:
         """Take a pending final round only after restored state has been loaded."""
-        meta = self._loop_inflight
+        meta = self._pending_meta()
         if (self._ready.is_set() and meta is not None and meta.kind == "final"
                 and meta.final_id is not None and meta.final_id != self.state.final_id):
             self.state.final_id, self.state.final_output_tokens = meta.final_id, 0
@@ -644,7 +673,10 @@ class AgentRuntime:
         elif meta.kind == "final":
             if self.loop is not None:
                 self._loop_end("final")
-        self._loop_inflight = meta
+        # Prompts taken before a turn starts are joined into it: with a final prompt among
+        # them the turn is the final round's (its allowance), whatever order they came in.
+        if meta.kind == "final" or getattr(self._loop_inflight, "kind", None) != "final":
+            self._loop_inflight = meta
         evidence = {}
         if meta.message_ids:
             evidence["message_ids"] = meta.message_ids

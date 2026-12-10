@@ -389,6 +389,26 @@ async def test_final_budget_restore_and_retry(tmp_path):
     await until(lambda: restored.state.turns == 4)
 
 
+
+@pytest.mark.parametrize("order", [("loop", "final"), ("final", "loop")])
+async def test_a_loop_prompt_joined_with_a_final_prompt_runs_as_the_final_round(tmp_path, order):
+    """A wake and the final prompt taken during the turn that spent agent_output_tokens join the
+    next turn: it is the final round's, with its allowance, not a loop turn with none left."""
+    adapter = FinalBudgetAdapter(tmp_path / "home")
+    rt, _ = runtime(tmp_path, adapter=adapter, **final_spec())
+    await rt.setup(restore=False)
+    await rt.prompt("loop", loop=LoopMeta(kind="loop", type="researcher", why="start"))
+    await until(lambda: rt.turn_id is not None)
+    metas = {"loop": LoopMeta(kind="loop", type="researcher", why="wake: message_board.mention",
+                              wake=True),
+             "final": LoopMeta(kind="final", type="researcher", final_id="r:cap:a")}
+    for kind in order:
+        await rt.prompt(kind, loop=metas[kind])
+    adapter.usage(32768)
+    adapter.finish()
+    await until(lambda: len(adapter.budgets) == 2 and rt.turn_id is not None)
+    assert adapter.budgets == [32768, 2048] and rt.in_final()
+
 @pytest.mark.parametrize("new_id,expected", [("round-1", 1348), ("round-2", 2048)])
 async def test_final_prompt_waits_for_restore_before_resetting_budget(tmp_path, new_id, expected):
     store = GatedStore()
