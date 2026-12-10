@@ -476,7 +476,7 @@ def compile_spec(spec: Spec, task: dict, bundle=None, folders: str | None = None
     if spec.stop_on_success:
         config["stop_on_success"] = True
     config["limits"] = spec.limits.model_dump(
-        include={"agent_max_turns", "agent_timeout_seconds", "trial_hours"}
+        include={"agent_max_turns", "agent_timeout_seconds", "command_timeout_seconds", "trial_hours"}
     )
     # the inference key goes into every agent's container: never the token a remote worker
     # syncs the bucket and starts sandboxes with

@@ -208,6 +208,11 @@ def test_the_pybot_spec_compiles(monkeypatch, pins):
                if "x-legion-workspace" in t}
     assert uploads == {"open_pr": "path", "run_bot": "ref_or_path"}
     assert names[0] == "agent-001" and len(names) == 10
+    # a world.call waits up to its route's x-legion-timeout_s: the command limit leaves room
+    longest = max(t.get("x-legion-timeout_s", 0) for t in config.manifest()["tools"])
+    assert longest == 390
+    assert all(ts.harbor.config["limits"]["command_timeout_seconds"] > longest
+               for ts in swarm.types.values())
 
 
 def test_the_antbench_spec_compiles(tmp_path, monkeypatch, pins):

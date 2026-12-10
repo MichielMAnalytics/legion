@@ -325,7 +325,7 @@ with a note in `attempt.json` and loads as `completed` (scoreable).
   worker exports nothing ([#121](https://github.com/huggingface/legion/issues/121)).
 
 A local `run.json` records the compiled spec, so its `limits` are those of the compiled spec:
-`agent_max_turns`, `agent_timeout_seconds`, `trial_hours` and the budget. A Slurm run's come from
+`agent_max_turns`, `agent_timeout_seconds`, `command_timeout_seconds`, `trial_hours` and the budget. A Slurm run's come from
 its `experiment/spec.yaml`, resolved with `cluster.env` and `run.env`, and include
 `run_timeout_seconds`. Secret values are never part of the result.
 

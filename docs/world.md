@@ -466,7 +466,8 @@ resources:
 ```
 
 A route's optional `timeout_s` (seconds, default: the gateway's 30) is how long the upstream may
-take to answer; the tool's manifest advertises it plus 30 s as `x-legion-timeout_s`. A route's
+take to answer; the tool's manifest advertises it plus 30 s as `x-legion-timeout_s`. A Pi agent's
+call also stops at `limits.command_timeout_seconds` (default 120): raise it for slower routes. A route's
 optional `workspace` (`{arg, default, skip, skip_prefix}`, as `x-legion-workspace` in "Local clone
 uploads"; `arg` must be a parameter) has `world.call` upload the agent's clone as a patch: the
 upstream gets it as `workspace: {base_sha, patch}` in the JSON body, next to the arguments.

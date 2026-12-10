@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from harbor.models.task.id import GitTaskId
 from harbor.models.trial.result import AgentInfo, TrialResult
+from harbor.trial.hooks import TrialEvent
 from harbor.utils.env import is_bool_env_value
 from harbor.utils.redaction import scrub_file_text
 from msgboard.client import Client
@@ -392,7 +393,7 @@ async def test_role_without_extra_text_or_board(prepared, monkeypatch):
         async def run(self):
             assert "Your role: explorer." in self.config.extra_instructions[0]
             assert "## Tools" not in self.config.extra_instructions[0]
-            assert not self.hooks
+            assert set(self.hooks) == {TrialEvent.AGENT_START}  # the command timeout's
             from harbor.models.verifier.result import VerifierResult
 
             self.result.verifier_result = VerifierResult(rewards={"reward": 0})
@@ -654,7 +655,7 @@ async def test_no_resources_or_tools_runs_independently(
 
     class IndependentTrial(FakeTrial):
         async def run(self):
-            assert set(self.hooks) == ({TrialEvent.AGENT_START} if reasoning else set())
+            assert set(self.hooks) == {TrialEvent.AGENT_START}  # the command timeout's
             assert set(self.config.agent.env) == {"HF_TOKEN", "LEGION_TOOLS_MANIFEST"}
             assert not self.config.environment.mounts
             from harbor.models.verifier.result import VerifierResult

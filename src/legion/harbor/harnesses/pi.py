@@ -13,6 +13,7 @@ from ..results import read_agent_text
 # supportsDeveloperRole setting. Use Pi's native extension hook instead.
 PI_CONFIG_DIR = "/tmp/harbor-pi-agent"
 OUTPUT_BUDGET_EXTENSION_PATH = f"{PI_CONFIG_DIR}/extensions/legion-output-budget.js"
+COMMAND_TIMEOUT_EXTENSION_PATH = f"{PI_CONFIG_DIR}/extensions/legion-command-timeout.js"
 COMPACTION_BUDGET_EVENT = "legion_compaction_budget"
 HF_CHAT_EXTENSION = """export default function (pi) {
   pi.on("before_provider_request", (event) => {
@@ -144,9 +145,53 @@ def build_output_budget_extension(budget: int) -> str:
 """
 
 
-def attach_pi_setup(trial, inference):
-    """`inference`: the agent's block (legion.models.Inference)."""
-    if inference.hf_router is None or inference.reasoning_effort in (None, "off"):
+COMMAND_TIMEOUT_EXTENSION = """export default function (pi) {
+  const limit = LIMIT;
+  const timedOut = /Command timed out after (\\S+) seconds$/;
+
+  pi.on("tool_call", (event) => {
+    if (event?.toolName !== "bash" || !event.input) return;
+    const asked = event.input.timeout;
+    if (!(typeof asked === "number" && Number.isFinite(asked) && asked > 0 && asked <= limit)) {
+      event.input.timeout = limit;
+    }
+  });
+
+  pi.on("tool_result", (event) => {
+    if (event?.toolName !== "bash" || !event.isError || !Array.isArray(event.content)) return;
+    let changed = false;
+    const content = event.content.map((part) => {
+      if (part?.type !== "text" || !timedOut.test(part.text)) return part;
+      changed = true;
+      return { ...part, text: part.text.replace(timedOut, (_, seconds) =>
+        `Command timed out after ${seconds} s and was stopped. Use a faster method, a smaller `
+        + "search, or run it in the background (`nohup CMD > out.log 2>&1 &`) and check the log.") };
+    });
+    if (changed) return { content };
+  });
+}
+"""
+
+
+def build_command_timeout_extension(seconds: float) -> str:
+    """Pi extension that stops each bash command after `seconds` (limits.command_timeout_seconds).
+    It sets the bash tool's own `timeout` argument (and lowers a longer one the model asked for),
+    so Pi kills the command's process tree and returns an error tool result while the turn goes
+    on. The result's status line is replaced with advice the model can act on."""
+    return COMMAND_TIMEOUT_EXTENSION.replace("LIMIT", f"{float(seconds):g}", 1)
+
+
+def attach_pi_setup(trial, inference, command_timeout: float | None = None):
+    """`inference`: the agent's block (legion.models.Inference); `command_timeout`: seconds each
+    bash command may run (limits.command_timeout_seconds), None for no limit."""
+    directory = f"{PI_CONFIG_DIR}/extensions"
+    extensions = {}
+    if inference.hf_router is not None and inference.reasoning_effort not in (None, "off"):
+        extensions[f"{directory}/legion-hf.js"] = HF_CHAT_EXTENSION
+    if command_timeout is not None:
+        extensions[COMMAND_TIMEOUT_EXTENSION_PATH] = build_command_timeout_extension(
+            command_timeout)
+    if not extensions:
         return
 
     prepared = False
@@ -155,12 +200,10 @@ def attach_pi_setup(trial, inference):
         nonlocal prepared
         if prepared:
             return
-        directory = f"{PI_CONFIG_DIR}/extensions"
+        writes = " && ".join(f"printf %s {shlex.quote(text)} > {path}"
+                             for path, text in extensions.items())
         await trial.agent.exec_as_agent(
-            trial.agent_environment,
-            f"mkdir -p {directory} && printf %s {shlex.quote(HF_CHAT_EXTENSION)} "
-            f"> {directory}/legion-hf.js",
-            timeout_sec=30,
+            trial.agent_environment, f"mkdir -p {directory} && {writes}", timeout_sec=30,
         )
         prepared = True
 

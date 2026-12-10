@@ -386,7 +386,8 @@ def test_compile_gives_one_harbor_type_per_role(tmp_path):
         "task": {"repo": "a/b",
                  "dataset": None, "selector": "lanes", "revision": "main"},
         "environment": {"backend": "hf-sandbox", "flavor": "cpu-basic"},
-        "limits": {"agent_max_turns": 150, "agent_timeout_seconds": None, "trial_hours": 23},
+        "limits": {"agent_max_turns": 150, "agent_timeout_seconds": None,
+                   "command_timeout_seconds": 120, "trial_hours": 23},
         "tools_dir": str(spec.tools_dir), "tools": ["message_board.*"],
         "resources_dir": str(spec.resources_dir), "namespace": "",
     }
@@ -1038,3 +1039,25 @@ def test_a_gateway_runs_on_sandbox_hf_jobs_workers(tmp_path):
     (tmp_path / "spec.yaml").write_text(yaml.safe_dump(data))
     with pytest.raises(ValueError, match="resources.local_repo needs resources.gateway"):
         Spec.load(tmp_path / "spec.yaml", env={})
+
+
+@pytest.mark.parametrize("limit,expected", [(None, 120), ("300", 300), ("null", None)])
+def test_command_timeout_reaches_the_workers_config(tmp_path, limit, expected):
+    path = tmp_path / "spec.yaml"
+    path.write_text("""
+model: Qwen/Qwen3.8-27B
+task:
+  repo: org/tasks
+  selector: test
+""" + ("" if limit is None else f"limits:\n  command_timeout_seconds: {limit}\n"))
+    swarm = compile_spec(Spec.load(path, env={}), TASK)
+    config = swarm.types["agent"].harbor.config
+    assert Spec.model_validate(config).limits.command_timeout_seconds == expected
+
+
+def test_command_timeout_must_be_positive(tmp_path):
+    path = tmp_path / "spec.yaml"
+    path.write_text("model: m\ntask:\n  repo: org/tasks\n  selector: test\n"
+                    "limits:\n  command_timeout_seconds: 0\n")
+    with pytest.raises(ValidationError, match="command_timeout_seconds"):
+        Spec.load(path, env={})

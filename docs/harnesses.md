@@ -92,6 +92,18 @@ unknown. Budgets price tokens with the role's `pricing`.
 turn normally. Codex and Antigravity have no such limit, so their turns run until they end or
 hit the role's `turn_timeout`.
 
+`limits.command_timeout_seconds` (default 120) stops each bash command a Pi agent runs after that
+many seconds, legion tools included. Pi kills the command and returns a tool result saying it
+timed out, with advice to use a faster method or run it in the background; the turn goes on.
+A longer `timeout` the model passes is lowered to the limit. Set it to `null` for no limit:
+
+```yaml
+limits:
+  command_timeout_seconds: 300   # or null
+```
+
+Other harnesses keep their own command timeouts.
+
 Legion tools stay shell commands, so every harness calls them the same way.
 
 ## Behind the gateway

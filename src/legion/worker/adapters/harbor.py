@@ -585,7 +585,7 @@ class HarborAdapter:
                 raise RuntimeError(f"success_check runs in a task sidecar, and backend "
                                    f"{config.environment.backend} cannot run sidecar services")
             if config.harness == "pi":
-                launch.attach_pi_setup(trial, inference)
+                launch.attach_pi_setup(trial, inference, config.limits.command_timeout_seconds)
             if self.bundle is not None:
                 launch.attach_tool_setup(trial, self.bundle)
             channel = Channel(emit=self._emit, prompts=self._prompts, home=self.home,

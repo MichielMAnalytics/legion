@@ -277,7 +277,7 @@ async def _run_experiment(config: Config):
         try:
             trial = await Trial.create(trial_config)
             if config.harness == "pi":
-                attach_pi_setup(trial, config.inference)
+                attach_pi_setup(trial, config.inference, config.limits.command_timeout_seconds)
             if config.tools:
                 attach_tool_setup(trial, bundle)
             result = await trial.run()

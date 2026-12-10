@@ -363,5 +363,8 @@ loop:
 limits:
   run_timeout_seconds: 176400                 # 48 h plus 1 h
   agent_max_turns: 150                        # per round
-  budget_usd: 80                              # the whole run; raise it for more agents or hours
+  # run_bot's timeout_s (360) plus world.call's 30 s HTTP margin is 390 s; 30 s more for
+  # uploading the clone, so a full bot run is never stopped as a slow command
+  command_timeout_seconds: 420
+  budget_usd: 80                             # the whole run; raise it for more agents or hours
   trial_hours: 21                             # plus turn_timeout must stay under hf-sandbox's 24 h

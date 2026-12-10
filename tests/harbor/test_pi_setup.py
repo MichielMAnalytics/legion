@@ -12,10 +12,12 @@ from harbor.trial.hooks import TrialEvent
 
 from legion.harbor.agent import read_turn as read_pi_turn
 from legion.harbor.harnesses.pi import (
+    COMMAND_TIMEOUT_EXTENSION_PATH,
     COMPACTION_BUDGET_EVENT,
     HF_CHAT_EXTENSION,
     PI_CONFIG_DIR,
     attach_pi_setup,
+    build_command_timeout_extension,
     build_output_budget_extension,
     pi_output_capped,
     terminal_pi_error,
@@ -71,6 +73,134 @@ def test_other_connections_need_no_extension(overrides):
     inference = Inference(**{"reasoning_effort": "low", **overrides})
     attach_pi_setup(trial, inference)
     assert not trial.hooks
+
+
+@pytest.mark.parametrize("effort", [None, "low"])
+async def test_command_timeout_installs_its_extension(effort):
+    trial = make_trial()
+    attach_pi_setup(trial, Inference(reasoning_effort=effort), command_timeout=120)
+    await trial.hooks[TrialEvent.AGENT_START](None)
+    command = trial.agent.exec_as_agent.call_args.args[1]
+    assert f"> {COMMAND_TIMEOUT_EXTENSION_PATH}" in command
+    assert ("legion-hf.js" in command) == (effort is not None)
+
+
+def test_no_command_timeout_installs_nothing():
+    trial = make_trial()
+    attach_pi_setup(trial, Inference(reasoning_effort=None), command_timeout=None)
+    assert not trial.hooks
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
+def test_command_timeout_extension_sets_and_caps_bash_timeouts_with_node(tmp_path):
+    ext = tmp_path / "ext.mjs"
+    ext.write_text(build_command_timeout_extension(120))
+    driver = tmp_path / "driver.mjs"
+    driver.write_text(f"""
+import init from {json.dumps(str(ext))};
+const handlers = {{}};
+init({{ on(name, fn) {{ handlers[name] = fn; }} }});
+const timeouts = [undefined, 30, 600, -1].map((timeout) => {{
+  const event = {{ toolName: "bash", input: {{ command: "x", timeout }} }};
+  handlers.tool_call(event);
+  return event.input.timeout;
+}});
+const other = {{ toolName: "read", input: {{ path: "x" }} }};
+handlers.tool_call(other);
+const timedOut = handlers.tool_result({{ toolName: "bash", isError: true, content: [
+  {{ type: "text", text: "partial\\n\\nCommand timed out after 30 seconds" }}] }});
+const failed = handlers.tool_result({{ toolName: "bash", isError: true, content: [
+  {{ type: "text", text: "Command exited with code 1" }}] }});
+console.log(JSON.stringify({{ timeouts, other: other.input, text: timedOut.content[0].text, failed }}));
+""")
+    proc = subprocess.run(["node", str(driver)], check=False, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["timeouts"] == [120, 30, 120, 120]  # unset, shorter kept, longer/invalid capped
+    assert out["other"] == {"path": "x"}
+    assert out["text"].startswith("partial\n\nCommand timed out after 30 s and was stopped.")
+    assert "run it in the background" in out["text"]
+    assert out.get("failed") is None
+
+
+@pytest.mark.skipif(not shutil.which("pi"), reason="needs pinned pi CLI")
+def test_command_timeout_stops_a_slow_command_against_pi(tmp_path):
+    """Real Pi with a fake model: a slow bash command stops at the limit, the model sees the
+    advice, and the same turn goes on to run another command and finish."""
+    seen: list[dict] = []
+
+    def call(n, command, extra=None):
+        arguments = json.dumps({"command": command, **(extra or {})})
+        return {"index": 0, "delta": {"role": "assistant", "tool_calls": [{
+            "index": 0, "id": f"call_{n}", "type": "function",
+            "function": {"name": "bash", "arguments": arguments}}]}, "finish_reason": None}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append(body)
+            n = len(seen)
+            if n == 1:  # a longer timeout than the limit is lowered to it
+                choice, finish = call(n, "sleep 30; echo never", {"timeout": 600}), "tool_calls"
+            elif n == 2:
+                choice, finish = call(n, "echo alive"), "tool_calls"
+            else:
+                choice = {"index": 0, "delta": {"role": "assistant", "content": "done"},
+                          "finish_reason": None}
+                finish = "stop"
+            chunks = [
+                {"id": f"c{n}", "object": "chat.completion.chunk", "model": "test-model",
+                 "choices": [choice]},
+                {"id": f"c{n}", "object": "chat.completion.chunk", "model": "test-model",
+                 "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+                 "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}},
+            ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for chunk in chunks:
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        (tmp_path / "extensions").mkdir()
+        (tmp_path / "extensions" / "legion-command-timeout.js").write_text(
+            build_command_timeout_extension(1))
+        (tmp_path / "models.json").write_text(json.dumps({"providers": {"custom": {
+            "baseUrl": f"http://127.0.0.1:{srv.server_address[1]}/v1",
+            "api": "openai-completions", "apiKey": "FAKE_KEY",
+            "models": [{"id": "test-model", "name": "test-model", "reasoning": False,
+                        "input": ["text"],
+                        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                        "contextWindow": 10000, "maxTokens": 1000}]}}}))
+        env = {**os.environ, "PI_CODING_AGENT_DIR": str(tmp_path), "FAKE_KEY": "sk-test"}
+        proc = subprocess.run(
+            ["pi", "--print", "--mode", "json", "--provider", "custom", "--model", "test-model",
+             "--session-dir", str(tmp_path / "sessions"), "go"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20, check=False,
+        )
+    finally:
+        srv.shutdown()
+    assert proc.returncode == 0, proc.stderr
+    assert len(seen) == 3
+
+    def last_tool_text(body):
+        message = body["messages"][-1]
+        assert message["role"] == "tool"
+        content = message["content"]
+        return content if isinstance(content, str) else "".join(p["text"] for p in content)
+
+    assert "Command timed out after 1 s and was stopped." in last_tool_text(seen[1])
+    assert "never" not in last_tool_text(seen[1])
+    assert last_tool_text(seen[2]).strip() == "alive"
+    out = tmp_path / "pi.txt"
+    out.write_text(proc.stdout + proc.stderr)
+    assert terminal_pi_error(out) is None
 
 
 @pytest.mark.parametrize("recovered", [False, True])

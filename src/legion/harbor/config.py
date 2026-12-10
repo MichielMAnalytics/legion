@@ -212,6 +212,8 @@ class Limits(Settings):
     run_timeout_seconds: float = Field(default=900, gt=0)
     agent_max_turns: int = Field(default=30, ge=1, strict=True)
     agent_timeout_seconds: float | None = Field(default=None, gt=0)
+    # Pi only: each bash command the agent runs is stopped after this long; null: no limit
+    command_timeout_seconds: float | None = Field(default=120, gt=0)
 
 
 class SuccessCheck(Settings):
