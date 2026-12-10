@@ -37,6 +37,7 @@ log = logging.getLogger(__name__)
 
 _EXEC_ENV = contextvars.ContextVar("legion_exec_env", default=None)
 _REGISTRY_ENV = contextvars.ContextVar("legion_registry_env", default=None)
+_TRANSFER_ARCHIVES = contextvars.ContextVar("legion_transfer_archives", default=None)
 # Harbor's egress kernel probe (EgressProbe): its image pulled at the worker's Harbor setup,
 # PULL_TRIES times at most, PULL_BACKOFF s before the second (doubling), each pull bounded by
 # PULL_TIMEOUT s; a failed probe run again up to PROBE_RETRIES times, PROBE_BACKOFF s first
@@ -274,7 +275,41 @@ async def pull_probe_image(backend: str) -> bool:
     return False
 
 
-class Docker(EgressProbe, _EnvOffArgv, DockerEnvironment):
+class _RetryTransfer:
+    """Retry Harbor's excluded-directory tar when the source changes during the read."""
+
+    async def service_exec(self, command, **kwargs):
+        archives = _TRANSFER_ARCHIVES.get()
+        if archives is not None and command.startswith("tar czf "):
+            archives.append((shlex.split(command)[2], kwargs.get("service")))
+        return await super().service_exec(command, **kwargs)
+
+    async def _download_dir_with_exclusions_impl(self, *, source_dir, target_dir, exclude, service):
+        for attempt in range(3):
+            archives = []
+            token = _TRANSFER_ARCHIVES.set(archives)
+            try:
+                return await super()._download_dir_with_exclusions_impl(
+                    source_dir=source_dir, target_dir=target_dir, exclude=exclude, service=service)
+            except RuntimeError as exc:
+                for path, target_service in archives:
+                    try:
+                        cleanup = await super().service_exec(
+                            f"rm -f {shlex.quote(path)}", service=target_service, timeout_sec=120, user="root")
+                        if cleanup.return_code:
+                            self.logger.warning("Failed to remove transfer archive %s", path)
+                    except Exception as cleanup_exc:  # best effort; retain the transfer error
+                        self.logger.warning("Failed to remove transfer archive %s: %s", path, cleanup_exc)
+                if (attempt == 2 or not str(exc).startswith(
+                        f"Failed to create transfer archive for {source_dir!r} with code 1:")):
+                    raise
+                self.logger.warning("%s changed during artifact transfer; retrying (%d/2)", source_dir, attempt + 1)
+                await asyncio.sleep(0.2 * (attempt + 1))
+            finally:
+                _TRANSFER_ARCHIVES.reset(token)
+
+
+class Docker(_RetryTransfer, EgressProbe, _EnvOffArgv, DockerEnvironment):
     """With `host_alias` (resources.gateway), `host.docker.internal` names this machine in the
     Trial, as podman's own host.containers.internal does (config.HOST_ALIASES). It goes on the
     service that owns `main`'s network: docker refuses extra_hosts on a container that shares
@@ -303,7 +338,7 @@ class Docker(EgressProbe, _EnvOffArgv, DockerEnvironment):
         return [*super()._docker_compose_paths, self._host_alias]
 
 
-class Podman(EgressProbe, _EnvOffArgv, PodmanEnvironment):
+class Podman(_RetryTransfer, EgressProbe, _EnvOffArgv, PodmanEnvironment):
     """Harbor 0.25's docker environment runs `compose exec` with no TTY flag (every agent and
     verifier command) and expects no pseudo-TTY, as docker compose does when its stdin is not a
     terminal; podman-compose 1.5 allocates one unless it gets `-T`, and the TTY's CRLF line ends
@@ -345,7 +380,7 @@ def sandbox_name(session_id: str, image: str) -> str:
     return f"{re.sub(r'[^a-zA-Z0-9_-]', '-', session_id)[:60]}-{hashlib.sha256(image.encode()).hexdigest()[:8]}"
 
 
-class HFSandbox(hf_sandbox.HFSandboxEnvironment):
+class HFSandbox(_RetryTransfer, hf_sandbox.HFSandboxEnvironment):
     """Harbor 0.25.0's hf-sandbox, whose `Sandbox.create` also gets
     - `namespace` (`environment.kwargs.namespace`): the user or org the sandboxes run and bill
       under; unset, the token's owner, as in Harbor;
@@ -424,7 +459,7 @@ class HFSandbox(hf_sandbox.HFSandboxEnvironment):
 _E2B_BUILDS = collections.defaultdict(asyncio.Lock)  # template -> lock, in this worker
 
 
-class E2B(e2b.E2BEnvironment):
+class E2B(_RetryTransfer, e2b.E2BEnvironment):
     """Harbor 0.25.0's E2B, whose Trials of one task build its template once. Each Trial that
     finds no template builds it, and E2B cancels a build when another of the same template
     starts ("build was cancelled"); a sandbox started before the build ends gets a 404."""

@@ -573,6 +573,7 @@ class HarborAdapter:
                 if not await recheck_egress(ENGINES[config.environment.backend]):
                     raise
                 trial = await launch.Trial.create(tc)
+            launch.check_trial_artifacts(trial)
             held = trial_secrets(trial, values=[key] if key else [])  # the key behind a gateway
             self._held |= held
             if hasattr(self.host, "remember"):

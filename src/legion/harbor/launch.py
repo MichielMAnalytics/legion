@@ -28,6 +28,7 @@ from legion.models import NO_KEY_ENV, loopback_url, wire_api_format
 from legion.registry import load
 from legion.world.protocol import TOKEN_HEADER
 
+from .artifacts import check_trial_artifacts
 from .config import (
     HARNESSES,
     HOST_ALIASES,
@@ -50,9 +51,8 @@ from .verifier import VERIFIER, scrub_trial, secret_values, shielded
 
 
 def environment_config(config):
-    """The Trial's environment. Docker's and podman's are legion's (`ENVIRONMENTS`), so a
-    standalone Trial too keeps the verifier's secrets off argv and sends podman-compose `-T`,
-    not Harbor's `--no-TTY`; the sandboxes' are Harbor's own."""
+    """Use legion's environments for standalone Trials, as the worker does: Docker and Podman
+    keep secrets off argv and fix Podman TTY flags; the sandboxes include legion's overrides."""
     backend = config.environment.backend
     if backend == "hf-sandbox":
         # The sandbox's idle timeout doesn't count a running foreground command as
@@ -60,6 +60,7 @@ def environment_config(config):
         # delete=True kills the sandbox (an HF Job) when the trial ends.
         return EnvironmentConfig(
             type=backend,
+            import_path=ENVIRONMENTS[backend],
             kwargs={
                 "flavor": config.environment.flavor,
                 "job_timeout": math.ceil(config.limits.run_timeout_seconds) + 60,
@@ -70,6 +71,7 @@ def environment_config(config):
         # E2B's timeout is the sandbox's whole lifetime; stop kills it when the trial ends.
         return EnvironmentConfig(
             type=backend,
+            import_path=ENVIRONMENTS[backend],
             kwargs={"sandbox_timeout_secs": math.ceil(config.limits.run_timeout_seconds) + 60},
             delete=True,
         )
@@ -276,6 +278,7 @@ async def _run_experiment(config: Config):
         trial_dir = trial_config.trials_dir / trial_config.trial_name
         try:
             trial = await Trial.create(trial_config)
+            check_trial_artifacts(trial)
             if config.harness == "pi":
                 attach_pi_setup(trial, config.inference, config.limits.command_timeout_seconds)
             if config.tools:

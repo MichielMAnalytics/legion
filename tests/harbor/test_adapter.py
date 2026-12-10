@@ -26,6 +26,7 @@ from harbor.models.agent.context import AgentContext
 from harbor.models.trial.config import TrialConfig
 from harbor.models.trial.result import ExceptionInfo, TrialResult
 from harbor.models.verifier.result import VerifierResult
+from harbor.trial.hooks import TrialEvent
 
 from legion import latency, secrets_file
 from legion.harbor import agent as legion_agent
@@ -292,7 +293,8 @@ class Trial(FakeTrial):
     async def _life(self):
         if self.fakes.start_gate:
             await self.fakes.start_gate.wait()
-        for hook in self.hooks.values():
+        hook = self.hooks.get(TrialEvent.AGENT_START)
+        if hook is not None:
             await hook(None)
         instruction = "TASK\n\n" + self.config.extra_instructions[0]
         try:
@@ -406,6 +408,11 @@ async def test_a_trial_is_named_for_its_swarm(fakes, tmp_path, monkeypatch):
     monkeypatch.setenv("SWARM", "crew-2")  # the worker's env
     a = adapter(tmp_path)
     _, events = await start(a)
+    from legion.harbor.artifacts import CheckedArtifacts
+
+    handler = fakes.trials[0]._artifact_handler
+    assert isinstance(handler, CheckedArtifacts)
+    assert handler.artifacts == ["/workspace"] and handler.logger is fakes.trials[0].handler_logger
     await a.send("Go.")
     assert (await read(events, "turn_ended"))[0].data == {"trial": "crew-2-agent-0000-t1"}
     project = f"{fakes.trials[0].config.trial_name}__env"
